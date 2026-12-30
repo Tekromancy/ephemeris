@@ -30,7 +30,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 USER_AGENT = (
-    "omarchy-ephemeris/1.0 (+https://themes.omarchy.org; Linux Hyprland POTD; Python-urllib)"
+    "omarchy-ephemeris/1.0.1 (+https://themes.omarchy.org; Linux Hyprland POTD; Python-urllib)"
 )
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -132,6 +132,29 @@ STARTER_META: dict[str, dict] = {
 }
 
 
+def _is_safe_http_url(raw: str | None) -> bool:
+    if not raw:
+        return False
+    candidate = raw.strip()
+    if not candidate or any(ord(ch) < 32 or ch.isspace() for ch in candidate):
+        return False
+    parsed = urllib.parse.urlsplit(candidate)
+    return parsed.scheme in ("https", "http") and bool(parsed.netloc)
+
+
+def _clean_text(raw: str | None) -> str:
+    """Normalizes remote feed text to strict single-line plain text safe for QtQuick AutoText and notify-send."""
+    if not raw:
+        return ""
+    text = html.unescape(str(raw))
+    text = re.sub(r"<[^>]*>", " ", text)
+    text = html.unescape(text)
+    # Strip any residual angle brackets so QtQuick Text.AutoText never enters HTML/RichText parsing
+    text = text.replace("<", "‹").replace(">", "›")
+    text = "".join(ch if (ch == " " or (ord(ch) >= 32 and ord(ch) != 127)) else " " for ch in text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 class CandidateImage:
     def __init__(
         self,
@@ -144,18 +167,10 @@ class CandidateImage:
     ) -> None:
         self.source = source
         self.title = _clean_text(title) or PROVIDER_SHORT_NAMES.get(source, source)
-        self.urls = [u for u in urls if u and u.startswith(("http://", "https://"))]
+        self.urls = [u.strip() for u in urls if _is_safe_http_url(u)]
         self.credit = _clean_text(credit)
-        self.page_url = page_url.strip()
+        self.page_url = page_url.strip() if _is_safe_http_url(page_url) else ""
         self.summary = _clean_text(summary)[:420]
-
-
-def _clean_text(raw: str | None) -> str:
-    if not raw:
-        return ""
-    stripped = re.sub(r"<[^>]+>", " ", raw)
-    unescaped = html.unescape(stripped)
-    return re.sub(r"\s+", " ", unescaped).strip()
 
 
 def load_config(path: Path | None = None) -> dict:
@@ -782,12 +797,24 @@ def get_active_omarchy_theme() -> str:
     return ""
 
 
+def _is_theme_installed(theme_name: str) -> bool:
+    if not theme_name:
+        return False
+    return (
+        (XDG_CONFIG / "omarchy" / "themes" / theme_name).is_dir()
+        or (XDG_STATE / "omarchy" / "themes" / theme_name).is_dir()
+    )
+
+
 def get_target_theme_name(cfg: dict) -> str:
-    if bool(cfg.get("follow_active_theme", False)):
-        active = get_active_omarchy_theme()
-        if active:
-            return active
-    return str(cfg.get("theme_name", "ephemeris"))
+    configured = str(cfg.get("theme_name", "ephemeris")).strip() or "ephemeris"
+    active = get_active_omarchy_theme()
+    if bool(cfg.get("follow_active_theme", False)) and active:
+        return active
+    # Plugin-only fallback: if `ephemeris` theme is neither active nor installed, target the active theme
+    if active and active != configured and configured == "ephemeris" and not _is_theme_installed(configured):
+        return active
+    return configured
 
 
 def get_backgrounds_dir(cfg: dict) -> Path:
@@ -866,10 +893,13 @@ def send_notification(summary: str, body: str, icon_path: Path | None = None) ->
     notify_bin = shutil.which("notify-send")
     if not notify_bin:
         return
+    clean_summary = _clean_text(summary) or "Ephemeris"
+    clean_lines = [_clean_text(line) for line in body.splitlines()]
+    clean_body = "\n".join(line for line in clean_lines if line)
     cmd = [notify_bin, "-a", "Ephemeris", "-t", "6500"]
     if icon_path and icon_path.is_file():
         cmd += ["-i", str(icon_path)]
-    cmd += [summary, body]
+    cmd += ["--", clean_summary, clean_body]
     subprocess.run(cmd, check=False, timeout=5)
 
 
@@ -1244,13 +1274,14 @@ def cmd_bar_json(args: argparse.Namespace, cfg: dict) -> int:
     manifest = load_manifest()
     meta = resolve_wallpaper_meta(cur, manifest)
 
-    src_short = str(meta.get("source_short") or "POTD")
-    title = str(meta.get("title") or (cur.stem if cur else "Ephemeris"))
-    credit = str(meta.get("credit") or "")
-    date_str = str(meta.get("date") or today.isoformat())
+    src_short = _clean_text(str(meta.get("source_short") or "POTD")) or "POTD"
+    src_label = _clean_text(str(meta.get("source_label") or src_short)) or src_short
+    title = _clean_text(str(meta.get("title") or (cur.stem if cur else "Ephemeris"))) or "Ephemeris"
+    credit = _clean_text(str(meta.get("credit") or ""))
+    date_str = _clean_text(str(meta.get("date") or today.isoformat()))
     w = meta.get("width")
     h = meta.get("height")
-    summary = str(meta.get("summary") or "")
+    summary = _clean_text(str(meta.get("summary") or ""))
 
     if args.no_title:
         label = ""
@@ -1266,7 +1297,7 @@ def cmd_bar_json(args: argparse.Namespace, cfg: dict) -> int:
     text_with_icon = f"󰋩 {label}".strip() if label else "󰋩"
 
     tt_lines = [title]
-    src_line = f"{meta.get('source_label') or src_short} • {date_str}"
+    src_line = f"{src_label} • {date_str}"
     if w and h:
         src_line += f" ({w}×{h})"
     tt_lines.append(src_line)
@@ -1286,7 +1317,7 @@ def cmd_bar_json(args: argparse.Namespace, cfg: dict) -> int:
         "title": title,
         "source": src_short,
         "credit": credit,
-        "page_url": str(meta.get("page_url") or ""),
+        "page_url": str(meta.get("page_url") or "") if _is_safe_http_url(str(meta.get("page_url") or "")) else "",
         "needs_sync": not has_today,
     }
     print(json.dumps(payload, ensure_ascii=False))
@@ -1336,8 +1367,14 @@ def cmd_menu_or_info(args: argparse.Namespace, cfg: dict) -> int:
 def cmd_open(args: argparse.Namespace, cfg: dict) -> int:
     cur = get_current_background_path()
     meta = resolve_wallpaper_meta(cur)
-    url = str(meta.get("page_url") or meta.get("image_url") or "")
+    url = ""
+    for key in ("page_url", "image_url"):
+        candidate = str(meta.get(key) or "").strip()
+        if _is_safe_http_url(candidate):
+            url = candidate
+            break
     if not url:
+        print("Refusing to open missing or non-HTTP(S) URL.", file=sys.stderr)
         return 1
     for launcher in ("omarchy-launch-browser", "xdg-open"):
         bin_p = shutil.which(launcher)

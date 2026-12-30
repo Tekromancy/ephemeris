@@ -2,8 +2,10 @@
 # Installed at ~/.config/omarchy/ephemeris.toml
 
 # Target Omarchy theme directory (`~/.config/omarchy/backgrounds/<theme_name>`)
-# Set `follow_active_theme = true` if you want Ephemeris to inject daily wallpapers
-# into whichever Omarchy theme you currently have active instead of just `ephemeris`.
+# When `theme_name = "ephemeris"` and the `ephemeris` theme is not installed locally
+# (for example, plugin-only installs via `omarchy plugin add`), Ephemeris automatically
+# targets your currently active Omarchy theme. Set `follow_active_theme = true` to
+# always inject daily wallpapers into whichever theme is active.
 theme_name = "ephemeris"
 follow_active_theme = false
 
