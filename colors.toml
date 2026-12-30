@@ -1,0 +1,39 @@
+# Ephemeris — Observatory Dark palette for Omarchy (Quattro v4+)
+# Engineered to frame daily astronomy, nature, and museum photography without chrome clash.
+
+mode = "dark"
+
+accent = "#7dcfff"
+selection = "#1f2937"
+muted = "#56637a"
+
+background = "#0d1117"
+dark_background = "#090d12"
+darker_background = "#05070a"
+lighter_background = "#161c26"
+
+foreground = "#d8dee9"
+dark_foreground = "#7b88a1"
+light_foreground = "#e5e9f0"
+bright_foreground = "#eceff4"
+
+red = "#f7768e"
+orange = "#ff9e64"
+yellow = "#e0af68"
+green = "#73daca"
+cyan = "#7dcfff"
+blue = "#7aa2f7"
+magenta = "#bb9af7"
+brown = "#9d7cd8"
+
+bright_red = "#ff899d"
+bright_yellow = "#f0c674"
+bright_green = "#89e8d8"
+bright_cyan = "#97dbff"
+bright_blue = "#92b4ff"
+bright_magenta = "#c9afff"
+
+splash_background = "#090d12"
+splash_foreground = "#d8dee9"
+splash_accent = "#7dcfff"
+splash_error = "#f7768e"

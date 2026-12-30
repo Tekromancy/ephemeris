@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "id": "com.tekromancy.ephemeris",
+  "name": "Ephemeris",
+  "version": "1.0.0",
+  "author": "Tekromancy",
+  "license": "MIT",
+  "description": "Multi-source Picture of the Day wallpaper sync and active photo title/credit bar widget for Omarchy.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Ephemeris POTD",
+    "category": "Appearance",
+    "allowMultiple": false,
+    "defaultSection": "centerEnd",
+    "defaults": {
+      "showSource": true,
+      "showTitle": true,
+      "maxLength": 34,
+      "autoSyncHours": 6
+    },
+    "schema": [
+      {
+        "key": "showSource",
+        "type": "boolean",
+        "label": "Show source prefix (e.g. Bing, NASA APOD)"
+      },
+      {
+        "key": "showTitle",
+        "type": "boolean",
+        "label": "Show active photo title beside icon"
+      },
+      {
+        "key": "maxLength",
+        "type": "number",
+        "label": "Maximum label characters on horizontal bar"
+      },
+      {
+        "key": "autoSyncHours",
+        "type": "number",
+        "label": "Background feed sync interval in hours (0 disables)"
+      }
+    ]
+  }
+}

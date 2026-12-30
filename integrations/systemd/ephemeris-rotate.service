@@ -1,0 +1,8 @@
+[Unit]
+Description=Rotate through today's Ephemeris Picture-of-the-Day wallpapers
+
+[Service]
+Type=oneshot
+Environment=OMARCHY_THEME_WAIT=1
+Environment=PATH=%h/.local/bin:%h/.local/share/omarchy/bin:/usr/local/bin:/usr/bin
+ExecStart=/bin/sh -c '[ "$(cat ${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/current/theme.name 2>/dev/null)" = "ephemeris" ] && exec "$HOME/.local/bin/ephemeris" next || exit 0'

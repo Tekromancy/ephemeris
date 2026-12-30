@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily sync timer for Ephemeris Picture-of-the-Day wallpapers
+
+[Timer]
+OnCalendar=*-*-* 06:30:00
+OnStartupSec=45s
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

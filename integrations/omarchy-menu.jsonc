@@ -1,0 +1,11 @@
+{
+  // Add inside ~/.config/omarchy/extensions/omarchy-menu.jsonc (or run `ephemeris merge-menu`)
+  "style.ephemeris": { "icon": "󰋩", "label": "Ephemeris (POTD)", "title": "Ephemeris" },
+  "style.ephemeris.next": { "icon": "󰒭", "label": "Next Picture of the Day", "action": "~/.local/bin/ephemeris next" },
+  "style.ephemeris.prev": { "icon": "󰒮", "label": "Previous Picture of the Day", "action": "~/.local/bin/ephemeris prev" },
+  "style.ephemeris.info": { "icon": "󰋼", "label": "Photo Title & Credit", "action": "~/.local/bin/ephemeris info --notify" },
+  "style.ephemeris.open": { "icon": "󰖟", "label": "Open Story in Browser", "action": "~/.local/bin/ephemeris open" },
+  "style.ephemeris.sync": { "icon": "󰑐", "label": "Sync Daily Feeds Now", "action": "~/.local/bin/ephemeris sync --force" },
+  "style.ephemeris.adapt": { "icon": "󰏘", "label": "Adapt Palette to Photo", "action": "~/.local/bin/ephemeris adapt" },
+  "style.ephemeris.reset": { "icon": "󰁯", "label": "Restore Observatory Dark", "action": "~/.local/bin/ephemeris reset-colors" }
+}

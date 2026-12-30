@@ -1,0 +1,1530 @@
+#!/usr/bin/env python3
+"""ephemeris: Multi-source Picture of the Day engine & bar helper for Omarchy.
+
+Zero external Python dependencies (Python 3.11+ stdlib only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import colorsys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import datetime as dt
+import fcntl
+import hashlib
+import html
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+USER_AGENT = (
+    "omarchy-ephemeris/1.0 (+https://themes.omarchy.org; Linux Hyprland POTD; Python-urllib)"
+)
+BROWSER_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+
+DEFAULT_CONFIG_PATH = XDG_CONFIG / "omarchy" / "ephemeris.toml"
+STATE_DIR = XDG_STATE / "omarchy" / "ephemeris"
+MANIFEST_PATH = STATE_DIR / "manifest.json"
+CURRENT_JSON_PATH = STATE_DIR / "current.json"
+LOCK_PATH = STATE_DIR / "sync.lock"
+
+DEFAULT_CONFIG: dict = {
+    "theme_name": "ephemeris",
+    "follow_active_theme": False,
+    "enabled_sources": [
+        "bing",
+        "nasa_apod",
+        "nasa_iotd",
+        "nasa_earth",
+        "wikimedia",
+        "eso_webb",
+        "artic",
+        "spotlight",
+    ],
+    "bing_market": "en-US",
+    "nasa_api_key": "",
+    "wallhaven_query": "landscape OR nature OR space",
+    "min_width": 1600,
+    "max_edge": 5120,
+    "landscape_only": True,
+    "prefer_webp": True,
+    "webp_quality": 90,
+    "keep_days": 1,
+    "on_sync": "primary",
+    "adapt_colors": False,
+    "aether_extract_mode": "normal",
+    "notify": True,
+}
+
+PROVIDER_SHORT_NAMES: dict[str, str] = {
+    "bing": "Bing",
+    "nasa_apod": "NASA APOD",
+    "nasa_iotd": "NASA IOTD",
+    "nasa_earth": "Earth Obs",
+    "wikimedia": "Wikimedia",
+    "eso_webb": "ESA/Webb",
+    "artic": "ArtIC",
+    "spotlight": "Spotlight",
+    "wallhaven": "Wallhaven",
+}
+
+PROVIDER_DESCRIPTIONS: dict[str, str] = {
+    "bing": "Bing Picture of the Day (4K UHD nature & travel photography)",
+    "nasa_apod": "NASA Astronomy Picture of the Day (science.nasa.gov API & RSS)",
+    "nasa_iotd": "NASA Image of the Day (official mission & telescope photography)",
+    "nasa_earth": "NASA Earth Observatory (daily orbital & satellite Earth imagery)",
+    "wikimedia": "Wikimedia Commons Picture of the Day (juried daily photography)",
+    "eso_webb": "ESA/Webb & ESO Southern Observatory cosmic releases",
+    "artic": "Art Institute of Chicago Open Access daily landscape masterwork",
+    "spotlight": "Windows Spotlight 4K daily curated landscape photography",
+    "wallhaven": "Wallhaven Top-of-the-Day (SFW 1440p+ 16:9/16:10 community pick)",
+}
+
+STARTER_META: dict[str, dict] = {
+    "1-ephemeris-horizon.webp": {
+        "source": "ephemeris",
+        "source_short": "Ephemeris",
+        "source_label": "Ephemeris Built-in",
+        "title": "Observatory Twilight Horizon",
+        "credit": "Ephemeris Starter Collection",
+        "page_url": "https://themes.omarchy.org",
+        "width": 3840,
+        "height": 2160,
+    },
+    "2-ephemeris-nebula.webp": {
+        "source": "ephemeris",
+        "source_short": "Ephemeris",
+        "source_label": "Ephemeris Built-in",
+        "title": "Deep-Field Emission Nebula",
+        "credit": "Ephemeris Starter Collection",
+        "page_url": "https://themes.omarchy.org",
+        "width": 3840,
+        "height": 2160,
+    },
+    "3-ephemeris-aurora.webp": {
+        "source": "ephemeris",
+        "source_short": "Ephemeris",
+        "source_label": "Ephemeris Built-in",
+        "title": "Sub-Polar Aurora Borealis",
+        "credit": "Ephemeris Starter Collection",
+        "page_url": "https://themes.omarchy.org",
+        "width": 3840,
+        "height": 2160,
+    },
+}
+
+
+class CandidateImage:
+    def __init__(
+        self,
+        source: str,
+        title: str,
+        urls: list[str],
+        credit: str = "",
+        page_url: str = "",
+        summary: str = "",
+    ) -> None:
+        self.source = source
+        self.title = _clean_text(title) or PROVIDER_SHORT_NAMES.get(source, source)
+        self.urls = [u for u in urls if u and u.startswith(("http://", "https://"))]
+        self.credit = _clean_text(credit)
+        self.page_url = page_url.strip()
+        self.summary = _clean_text(summary)[:420]
+
+
+def _clean_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    stripped = re.sub(r"<[^>]+>", " ", raw)
+    unescaped = html.unescape(stripped)
+    return re.sub(r"\s+", " ", unescaped).strip()
+
+
+def load_config(path: Path | None = None) -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    target = path or DEFAULT_CONFIG_PATH
+    if target.is_file():
+        with target.open("rb") as fh:
+            cfg.update(tomllib.load(fh))
+    return cfg
+
+
+def http_get(url: str, timeout: int = 20, browser_ua: bool = False) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": BROWSER_UA if browser_ua else USER_AGENT,
+            "Accept": "*/*",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def http_get_json(url: str, timeout: int = 20, browser_ua: bool = False) -> object:
+    raw = http_get(url, timeout=timeout, browser_ua=browser_ua)
+    return json.loads(raw.decode("utf-8", errors="replace"))
+
+
+def parse_image_dimensions(data: bytes) -> tuple[int, int, str] | None:
+    if len(data) < 32:
+        return None
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        if w > 0 and h > 0:
+            return w, h, "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8 " and len(data) >= 30:
+            w, h = struct.unpack("<HH", data[26:30])
+            return (w & 0x3FFF), (h & 0x3FFF), "webp"
+        if chunk == b"VP8L" and len(data) >= 25:
+            b0, b1, b2, b3 = data[21], data[22], data[23], data[24]
+            w = 1 + (((b1 & 0x3F) << 8) | b0)
+            h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+            return w, h, "webp"
+        if chunk == b"VP8X" and len(data) >= 30:
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            return w, h, "webp"
+    if data[:2] == b"\xff\xd8":
+        idx = 2
+        n = len(data)
+        sof_markers = {
+            0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+            0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+        }
+        while idx < n - 9:
+            if data[idx] != 0xFF:
+                idx += 1
+                continue
+            while idx < n and data[idx] == 0xFF:
+                idx += 1
+            if idx >= n:
+                break
+            marker = data[idx]
+            idx += 1
+            if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7):
+                continue
+            if idx + 2 > n:
+                break
+            seg_len = struct.unpack(">H", data[idx : idx + 2])[0]
+            if seg_len < 2 or idx + seg_len > n:
+                break
+            if marker in sof_markers and idx + 7 <= n:
+                h, w = struct.unpack(">HH", data[idx + 3 : idx + 7])
+                if w > 0 and h > 0:
+                    return w, h, "jpg"
+            idx += seg_len
+    return None
+
+
+def _extract_rss_candidates(
+    xml_bytes: bytes,
+    source: str,
+    max_items: int = 5,
+    reject_substrings: tuple[str, ...] = ("nasa-logo", "avatar", "favicon", "1x1", "pixel"),
+) -> list[CandidateImage]:
+    root = ET.fromstring(xml_bytes)
+    items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
+    candidates: list[CandidateImage] = []
+    for item in items[:max_items]:
+        title = ""
+        link = ""
+        desc = ""
+        credit = ""
+        urls: list[str] = []
+        for child in item:
+            tag = child.tag.split("}")[-1]
+            if tag == "title" and child.text:
+                title = child.text
+            elif tag == "link":
+                if child.text and child.text.strip():
+                    link = child.text.strip()
+                elif child.attrib.get("href"):
+                    link = child.attrib["href"].strip()
+            elif tag in ("description", "summary", "encoded", "content") and child.text:
+                if len(child.text) > len(desc):
+                    desc = child.text
+                for img_url in re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', child.text, re.I):
+                    urls.append(html.unescape(img_url))
+                for href_url in re.findall(
+                    r'<a[^>]+href=["\']([^"\']+\.(?:jpg|jpeg|png|webp)(?:\?[^"\']*)?)["\']',
+                    child.text,
+                    re.I,
+                ):
+                    urls.insert(0, html.unescape(href_url))
+            elif tag in ("creator", "author") and child.text:
+                credit = child.text
+            elif tag == "enclosure":
+                enc_url = child.attrib.get("url", "")
+                enc_type = child.attrib.get("type", "image/")
+                if enc_url and ("image" in enc_type or re.search(r"\.(jpg|jpeg|png|webp)", enc_url, re.I)):
+                    urls.insert(0, enc_url)
+            elif tag in ("content", "thumbnail") and child.attrib.get("url"):
+                m_url = child.attrib["url"]
+                if tag == "content":
+                    urls.insert(0, m_url)
+                else:
+                    urls.append(m_url)
+
+        cleaned_urls: list[str] = []
+        seen: set[str] = set()
+        for u in urls:
+            u = u.strip()
+            if not u or any(bad in u.lower() for bad in reject_substrings):
+                continue
+            upgraded = re.sub(r"-\d{2,4}x\d{2,4}(\.(?:jpg|jpeg|png|webp))", r"\1", u, flags=re.I)
+            if upgraded != u and upgraded not in seen:
+                seen.add(upgraded)
+                cleaned_urls.append(upgraded)
+            if u not in seen:
+                seen.add(u)
+                cleaned_urls.append(u)
+
+        if cleaned_urls:
+            candidates.append(
+                CandidateImage(
+                    source=source,
+                    title=title,
+                    urls=cleaned_urls,
+                    credit=credit,
+                    page_url=link,
+                    summary=desc,
+                )
+            )
+    return candidates
+
+
+def fetch_bing(cfg: dict, today: dt.date) -> list[CandidateImage]:
+    market = urllib.parse.quote(str(cfg.get("bing_market", "en-US")))
+    api_url = f"https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=3&mkt={market}"
+    data = http_get_json(api_url, browser_ua=True)
+    if not isinstance(data, dict):
+        return []
+    out: list[CandidateImage] = []
+    for img in data.get("images", []):
+        urlbase = img.get("urlbase", "")
+        rel_url = img.get("url", "")
+        urls: list[str] = []
+        if urlbase:
+            urls.append(f"https://www.bing.com{urlbase}_UHD.jpg")
+            urls.append(f"https://www.bing.com{urlbase}_1920x1080.jpg")
+        if rel_url:
+            urls.append(rel_url if rel_url.startswith("http") else f"https://www.bing.com{rel_url}")
+        copyright_raw = img.get("copyright", "")
+        title = img.get("title") or copyright_raw.split("(")[0].strip() or "Bing Picture of the Day"
+        page_url = img.get("copyrightlink", "https://www.bing.com")
+        if urls:
+            out.append(
+                CandidateImage(
+                    source="bing",
+                    title=title,
+                    urls=urls,
+                    credit=copyright_raw,
+                    page_url=page_url,
+                    summary=copyright_raw,
+                )
+            )
+    return out
+
+
+def _parse_apod_wp_record(rec: dict) -> CandidateImage | None:
+    if not isinstance(rec, dict):
+        return None
+    media_type = str(rec.get("media_type", "image")).lower()
+    if media_type and media_type != "image":
+        return None
+    urls: list[str] = []
+    for key in ("hdurl", "url"):
+        val = str(rec.get(key) or "").strip()
+        if not val or "nasa-logo" in val.lower():
+            continue
+        if key == "url" and "/image-article/" in val and not re.search(
+            r"\.(jpg|jpeg|png|webp)(\?|$)", val, re.I
+        ):
+            continue
+        hi_val = re.sub(r"([?&])w=\d+", r"\1w=3840", val)
+        hi_val = re.sub(r"&h=\d+", "", hi_val)
+        if hi_val != val:
+            urls.append(hi_val)
+        urls.append(val)
+    if not urls:
+        return None
+    return CandidateImage(
+        source="nasa_apod",
+        title=str(rec.get("title") or "NASA Astronomy Picture of the Day"),
+        urls=urls,
+        credit=str(rec.get("copyright") or rec.get("credit") or "NASA / APOD"),
+        page_url=str(rec.get("permalink") or "https://science.nasa.gov/apod/"),
+        summary=str(rec.get("explanation") or ""),
+    )
+
+
+def fetch_nasa_apod(cfg: dict, today: dt.date) -> list[CandidateImage]:
+    out: list[CandidateImage] = []
+    for offset in range(0, 4):
+        d_str = (today - dt.timedelta(days=offset)).isoformat()
+        wp_url = (
+            "https://science.nasa.gov/wp-json/wp/v2/apod-basic"
+            if offset == 0
+            else f"https://science.nasa.gov/wp-json/wp/v2/apod-basic?date={d_str}"
+        )
+        try:
+            payload = http_get_json(wp_url)
+            records = payload if isinstance(payload, list) else [payload]
+            for rec in records:
+                cand = _parse_apod_wp_record(rec)
+                if cand:
+                    out.append(cand)
+            if out:
+                return out
+        except Exception:
+            pass
+    try:
+        rss_bytes = http_get("https://science.nasa.gov/feed/apod-basic/")
+        rss_cands = _extract_rss_candidates(rss_bytes, "nasa_apod", max_items=5)
+        if rss_cands:
+            return rss_cands
+    except Exception:
+        pass
+    api_key = str(cfg.get("nasa_api_key") or "").strip()
+    if api_key:
+        try:
+            legacy_url = f"https://api.nasa.gov/planetary/apod?api_key={urllib.parse.quote(api_key)}&count=3"
+            payload = http_get_json(legacy_url)
+            records = payload if isinstance(payload, list) else [payload]
+            for rec in records:
+                cand = _parse_apod_wp_record(rec)
+                if cand:
+                    out.append(cand)
+        except Exception:
+            pass
+    return out
+
+
+def fetch_nasa_iotd(cfg: dict, today: dt.date) -> list[CandidateImage]:
+    for feed_url in (
+        "https://www.nasa.gov/feeds/iotd-feed/",
+        "https://www.nasa.gov/rss/dyn/lg_image_of_the_day.rss",
+    ):
+        try:
+            cands = _extract_rss_candidates(http_get(feed_url), "nasa_iotd", max_items=6)
+            if cands:
+                return cands
+        except Exception:
+            continue
+    return []
+
+
+def fetch_nasa_earth(cfg: dict, today: dt.date) -> list[CandidateImage]:
+    return _extract_rss_candidates(
+        http_get("https://science.nasa.gov/feed/?science_org=19791%2C22453"),
+        "nasa_earth",
+        max_items=6,
+    )
+
+
+def _commons_rendered_url(file_title: str, target_width: int = 3840) -> list[str]:
+    if not file_title.lower().startswith("file:"):
+        file_title = f"File:{file_title}"
+    params = urllib.parse.urlencode(
+        {
+            "action": "query",
+            "format": "json",
+            "titles": file_title,
+            "prop": "imageinfo",
+            "iiprop": "url|size|mime",
+            "iiurlwidth": str(target_width),
+        }
+    )
+    data = http_get_json(f"https://commons.wikimedia.org/w/api.php?{params}")
+    if not isinstance(data, dict):
+        return []
+    urls: list[str] = []
+    for page in data.get("query", {}).get("pages", {}).values():
+        infos = page.get("imageinfo", [])
+        if not infos:
+            continue
+        info = infos[0]
+        mime = str(info.get("mime", "")).lower()
+        thumb_url = info.get("thumburl", "")
+        orig_url = info.get("url", "")
+        if mime in ("image/jpeg", "image/png", "image/webp"):
+            if int(info.get("width", 0)) > 6144 and thumb_url:
+                urls.append(thumb_url)
+            if orig_url:
+                urls.append(orig_url)
+            if thumb_url and thumb_url not in urls:
+                urls.append(thumb_url)
+        elif thumb_url:
+            urls.append(thumb_url)
+    return urls
+
+
+def fetch_wikimedia(cfg: dict, today: dt.date) -> list[CandidateImage]:
+    out: list[CandidateImage] = []
+    for offset in range(0, 3):
+        d = today - dt.timedelta(days=offset)
+        feat_url = (
+            f"https://en.wikipedia.org/api/rest_v1/feed/featured/"
+            f"{d.year:04d}/{d.month:02d}/{d.day:02d}"
+        )
+        try:
+            data = http_get_json(feat_url)
+            if isinstance(data, dict) and isinstance(data.get("image"), dict):
+                img_block = data["image"]
+                file_title = str(img_block.get("title") or "")
+                orig_src = str(img_block.get("image", {}).get("source") or "")
+                thumb_src = str(img_block.get("thumbnail", {}).get("source") or "")
+                urls: list[str] = []
+                if file_title and re.search(r"\.(tif|tiff|svg|djvu|pdf)$", orig_src, re.I):
+                    urls.extend(_commons_rendered_url(file_title))
+                else:
+                    if orig_src:
+                        urls.append(orig_src)
+                    if thumb_src:
+                        hi_thumb = re.sub(r"/\d+px-", "/3840px-", thumb_src)
+                        if hi_thumb != thumb_src:
+                            urls.insert(0, hi_thumb)
+                        urls.append(thumb_src)
+                desc = str(img_block.get("description", {}).get("text") or "") if isinstance(img_block.get("description"), dict) else ""
+                artist = str(img_block.get("artist", {}).get("text") or "") if isinstance(img_block.get("artist"), dict) else ""
+                page_url = str(img_block.get("file_page") or "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_day")
+                if urls:
+                    out.append(
+                        CandidateImage(
+                            source="wikimedia",
+                            title=desc[:110] or file_title.replace("File:", ""),
+                            urls=urls,
+                            credit=artist or "Wikimedia Commons",
+                            page_url=page_url,
+                            summary=desc,
+                        )
+                    )
+                    return out
+        except Exception:
+            pass
+    return out
+
+
+def fetch_eso_webb(cfg: dict, today: dt.date) -> list[CandidateImage]:
+    out: list[CandidateImage] = []
+    for feed_url in ("https://esawebb.org/news/feed/", "https://www.eso.org/public/news/feed/"):
+        try:
+            cands = _extract_rss_candidates(http_get(feed_url), "eso_webb", max_items=5)
+            for cand in cands:
+                upgraded: list[str] = []
+                for u in cand.urls:
+                    for variant in ("/wallpaper5/", "/wallpaper3/", "/large/"):
+                        for token in ("/screen/", "/medium/", "/thumb300y/"):
+                            if token in u:
+                                upgraded.append(u.replace(token, variant))
+                    upgraded.append(u)
+                cand.urls = list(dict.fromkeys(upgraded))
+                out.append(cand)
+            if out:
+                return out
+        except Exception:
+            continue
+    return out
+
+
+def fetch_artic(cfg: dict, today: dt.date) -> list[CandidateImage]:
+    params = urllib.parse.urlencode(
+        {
+            "q": "landscape painting",
+            "query[term][is_public_domain]": "true",
+            "limit": "40",
+            "fields": "id,title,artist_title,date_display,image_id",
+        }
+    )
+    payload = http_get_json(f"https://api.artic.edu/api/v1/artworks/search?{params}")
+    if not isinstance(payload, dict):
+        return []
+    iiif_base = str(payload.get("config", {}).get("iiif_url") or "https://www.artic.edu/iiif/2").rstrip("/")
+    artworks = [a for a in payload.get("data", []) if isinstance(a, dict) and a.get("image_id")]
+    if not artworks:
+        return []
+    start_idx = today.timetuple().tm_yday % len(artworks)
+    ordered = artworks[start_idx:] + artworks[:start_idx]
+    out: list[CandidateImage] = []
+    for art in ordered[:5]:
+        img_id = art["image_id"]
+        art_id = art.get("id", "")
+        artist = str(art.get("artist_title") or "Art Institute of Chicago")
+        date_disp = str(art.get("date_display") or "")
+        out.append(
+            CandidateImage(
+                source="artic",
+                title=str(art.get("title") or "Art Institute Masterwork"),
+                urls=[
+                    f"{iiif_base}/{img_id}/full/full/0/default.jpg",
+                    f"{iiif_base}/{img_id}/full/1686,/0/default.jpg",
+                    f"{iiif_base}/{img_id}/full/843,/0/default.jpg",
+                ],
+                credit=f"{artist} ({date_disp})" if date_disp else artist,
+                page_url=f"https://www.artic.edu/artworks/{art_id}" if art_id else "https://www.artic.edu",
+            )
+        )
+    return out
+
+
+def fetch_spotlight(cfg: dict, today: dt.date) -> list[CandidateImage]:
+    out: list[CandidateImage] = []
+    v4_url = (
+        "https://fd.api.iris.microsoft.com/v4/api/selection"
+        "?placement=88000820&bcnt=3&country=US&locale=en-US&fmt=json"
+    )
+    try:
+        payload = http_get_json(v4_url, browser_ua=True)
+        if isinstance(payload, dict):
+            for wrapper in payload.get("batchrsp", {}).get("items", []):
+                raw_item = wrapper.get("item")
+                parsed = json.loads(raw_item) if isinstance(raw_item, str) else raw_item
+                if not isinstance(parsed, dict):
+                    continue
+                ad = parsed.get("ad", parsed)
+                asset = (
+                    ad.get("landscapeImage", {}).get("asset")
+                    or ad.get("image_fullscreen_001_landscape", {}).get("u")
+                    or ""
+                )
+                if asset:
+                    title = ad.get("title") or ad.get("hs1_title_text", {}).get("tx") or "Windows Spotlight"
+                    credit = ad.get("copyright") or ad.get("copyright_text", {}).get("tx") or "Microsoft Spotlight"
+                    cta = str(ad.get("ctaUri") or "https://www.bing.com")
+                    out.append(
+                        CandidateImage(
+                            source="spotlight",
+                            title=str(title),
+                            urls=[str(asset)],
+                            credit=str(credit),
+                            page_url=cta if cta.startswith("http") else "https://www.bing.com",
+                        )
+                    )
+    except Exception:
+        pass
+    return out
+
+
+def fetch_wallhaven(cfg: dict, today: dt.date) -> list[CandidateImage]:
+    query = str(cfg.get("wallhaven_query") or "").strip()
+    params: dict[str, str] = {
+        "sorting": "toplist",
+        "topRange": "1d",
+        "purity": "100",
+        "categories": "100",
+        "atleast": "2560x1440",
+        "ratios": "16x9,16x10",
+    }
+    if query:
+        params["q"] = query
+    payload = http_get_json(f"https://wallhaven.cc/api/v1/search?{urllib.parse.urlencode(params)}", browser_ua=True)
+    if not isinstance(payload, dict):
+        return []
+    out: list[CandidateImage] = []
+    for item in payload.get("data", [])[:4]:
+        path = str(item.get("path") or "")
+        if path:
+            wid = str(item.get("id") or "")
+            res = str(item.get("resolution") or "")
+            out.append(
+                CandidateImage(
+                    source="wallhaven",
+                    title=f"Wallhaven Top Daily #{wid} ({res})".strip(),
+                    urls=[path],
+                    credit="Wallhaven Community",
+                    page_url=str(item.get("url") or f"https://wallhaven.cc/w/{wid}"),
+                )
+            )
+    return out
+
+
+PROVIDERS = {
+    "bing": fetch_bing,
+    "nasa_apod": fetch_nasa_apod,
+    "nasa_iotd": fetch_nasa_iotd,
+    "nasa_earth": fetch_nasa_earth,
+    "wikimedia": fetch_wikimedia,
+    "eso_webb": fetch_eso_webb,
+    "artic": fetch_artic,
+    "spotlight": fetch_spotlight,
+    "wallhaven": fetch_wallhaven,
+}
+
+
+def transcode_and_cap_image(
+    raw_bytes: bytes,
+    src_ext: str,
+    width: int,
+    height: int,
+    dest_stem: Path,
+    max_edge: int = 5120,
+    prefer_webp: bool = True,
+    webp_quality: int = 90,
+) -> tuple[Path, int, int]:
+    needs_resize = max(width, height) > max_edge
+    scale = min(1.0, max_edge / float(max(width, height)))
+    target_w = max(1, int(round(width * scale)))
+    target_h = max(1, int(round(height * scale)))
+
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            im = im.convert("RGB")
+            if needs_resize:
+                im = im.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            out_ext = "webp" if prefer_webp else src_ext
+            out_path = dest_stem.with_suffix(f".{out_ext}")
+            tmp_path = dest_stem.with_suffix(f".tmp.{out_ext}")
+            if out_ext == "webp":
+                im.save(tmp_path, format="WEBP", quality=webp_quality, method=6)
+            elif out_ext in ("jpg", "jpeg"):
+                im.save(tmp_path, format="JPEG", quality=92, optimize=True)
+            else:
+                im.save(tmp_path, format="PNG", optimize=True)
+            tmp_path.replace(out_path)
+            return out_path, im.width, im.height
+    except Exception:
+        pass
+
+    with tempfile.NamedTemporaryFile(
+        dir=dest_stem.parent, prefix=".ephem_in_", suffix=f".{src_ext}", delete=False
+    ) as tf:
+        tf.write(raw_bytes)
+        in_tmp = Path(tf.name)
+
+    try:
+        cwebp_bin = shutil.which("cwebp")
+        magick_bin = shutil.which("magick") or shutil.which("convert")
+        ffmpeg_bin = shutil.which("ffmpeg")
+
+        if prefer_webp and cwebp_bin and not needs_resize:
+            out_path = dest_stem.with_suffix(".webp")
+            tmp_out = dest_stem.with_suffix(".tmp.webp")
+            res = subprocess.run(
+                [cwebp_bin, "-quiet", "-q", str(webp_quality), "-m", "6", "-sharp_yuv", str(in_tmp), "-o", str(tmp_out)],
+                check=False,
+                timeout=45,
+            )
+            if res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 16384:
+                tmp_out.replace(out_path)
+                return out_path, width, height
+            tmp_out.unlink(missing_ok=True)
+
+        if magick_bin and (needs_resize or prefer_webp):
+            out_ext = "webp" if prefer_webp else src_ext
+            out_path = dest_stem.with_suffix(f".{out_ext}")
+            tmp_out = dest_stem.with_suffix(f".tmp.{out_ext}")
+            cmd = [magick_bin, str(in_tmp)]
+            if needs_resize:
+                cmd += ["-colorspace", "RGB", "-filter", "Lanczos", "-resize", f"{max_edge}x{max_edge}>", "-colorspace", "sRGB"]
+            cmd += ["-quality", str(webp_quality), str(tmp_out)]
+            res = subprocess.run(cmd, check=False, timeout=60)
+            if res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 16384:
+                tmp_out.replace(out_path)
+                return out_path, target_w, target_h
+            tmp_out.unlink(missing_ok=True)
+
+        if ffmpeg_bin and (needs_resize or prefer_webp):
+            out_ext = "webp" if prefer_webp else src_ext
+            out_path = dest_stem.with_suffix(f".{out_ext}")
+            tmp_out = dest_stem.with_suffix(f".tmp.{out_ext}")
+            vf = f"scale='min({max_edge},iw)':'min({max_edge},ih)':force_original_aspect_ratio=decrease"
+            res = subprocess.run(
+                [ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(in_tmp), "-vf", vf, "-frames:v", "1", "-quality", str(webp_quality), str(tmp_out)],
+                check=False,
+                timeout=60,
+            )
+            if res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 16384:
+                tmp_out.replace(out_path)
+                return out_path, target_w, target_h
+            tmp_out.unlink(missing_ok=True)
+
+        out_path = dest_stem.with_suffix(f".{src_ext}")
+        shutil.copyfile(in_tmp, out_path)
+        return out_path, width, height
+    finally:
+        in_tmp.unlink(missing_ok=True)
+
+
+def get_active_omarchy_theme() -> str:
+    for p in (
+        XDG_STATE / "omarchy" / "current" / "theme.name",
+        XDG_CONFIG / "omarchy" / "current" / "theme.name",
+    ):
+        if p.is_file():
+            return p.read_text(encoding="utf-8", errors="replace").strip()
+    if shutil.which("omarchy"):
+        res = subprocess.run(["omarchy", "theme", "current"], capture_output=True, text=True, check=False, timeout=5)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    return ""
+
+
+def get_target_theme_name(cfg: dict) -> str:
+    if bool(cfg.get("follow_active_theme", False)):
+        active = get_active_omarchy_theme()
+        if active:
+            return active
+    return str(cfg.get("theme_name", "ephemeris"))
+
+
+def get_backgrounds_dir(cfg: dict) -> Path:
+    return XDG_CONFIG / "omarchy" / "backgrounds" / get_target_theme_name(cfg)
+
+
+def get_theme_dir(cfg: dict) -> Path:
+    return XDG_CONFIG / "omarchy" / "themes" / get_target_theme_name(cfg)
+
+
+def get_current_background_path() -> Path | None:
+    for link in (
+        XDG_STATE / "omarchy" / "current" / "background",
+        XDG_CONFIG / "omarchy" / "current" / "background",
+    ):
+        if link.exists():
+            try:
+                return link.resolve()
+            except Exception:
+                return link
+    return None
+
+
+def list_theme_wallpapers(cfg: dict) -> list[Path]:
+    """Lists all selectable still backgrounds for the active/target theme in cycle order."""
+    active_theme = get_active_omarchy_theme() or get_target_theme_name(cfg)
+    dirs = [
+        XDG_CONFIG / "omarchy" / "backgrounds" / active_theme,
+        XDG_STATE / "omarchy" / "current" / "theme" / "backgrounds",
+        XDG_CONFIG / "omarchy" / "themes" / active_theme / "backgrounds",
+    ]
+    exts = {".webp", ".jpg", ".jpeg", ".png"}
+    by_name: dict[str, Path] = {}
+    for d in dirs:
+        if d.is_dir():
+            for p in sorted(d.iterdir()):
+                if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in exts:
+                    by_name.setdefault(p.name, p)
+    return [by_name[k] for k in sorted(by_name.keys())]
+
+
+def set_omarchy_background(image_path: Path) -> bool:
+    if shutil.which("omarchy"):
+        res = subprocess.run(["omarchy", "theme", "bg", "set", str(image_path)], check=False, timeout=15)
+        if res.returncode == 0:
+            return True
+    if shutil.which("omarchy-theme-bg-set"):
+        res = subprocess.run(["omarchy-theme-bg-set", str(image_path)], check=False, timeout=15)
+        return res.returncode == 0
+    return False
+
+
+def cycle_omarchy_background(step: int, cfg: dict) -> Path | None:
+    walls = list_theme_wallpapers(cfg)
+    cur = get_current_background_path()
+    if walls:
+        idx = -1
+        if cur:
+            for i, w in enumerate(walls):
+                if w.name == cur.name or w.resolve() == cur:
+                    idx = i
+                    break
+        next_wall = walls[(idx + step) % len(walls)] if idx >= 0 else walls[0]
+        if set_omarchy_background(next_wall):
+            return next_wall
+
+    if step > 0:
+        if shutil.which("omarchy"):
+            subprocess.run(["omarchy", "theme", "bg", "next"], check=False, timeout=15)
+        elif shutil.which("omarchy-theme-bg-next"):
+            subprocess.run(["omarchy-theme-bg-next"], check=False, timeout=15)
+    return get_current_background_path()
+
+
+def send_notification(summary: str, body: str, icon_path: Path | None = None) -> None:
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return
+    cmd = [notify_bin, "-a", "Ephemeris", "-t", "6500"]
+    if icon_path and icon_path.is_file():
+        cmd += ["-i", str(icon_path)]
+    cmd += [summary, body]
+    subprocess.run(cmd, check=False, timeout=5)
+
+
+def load_manifest() -> dict[str, dict]:
+    if MANIFEST_PATH.is_file():
+        try:
+            return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def save_manifest(manifest: dict[str, dict]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = MANIFEST_PATH.with_suffix(".tmp.json")
+    tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(MANIFEST_PATH)
+
+
+def resolve_wallpaper_meta(bg_path: Path | None, manifest: dict[str, dict] | None = None) -> dict:
+    if not bg_path:
+        return {}
+    m = manifest if manifest is not None else load_manifest()
+    if bg_path.name in m:
+        return m[bg_path.name]
+    if bg_path.name in STARTER_META:
+        return dict(STARTER_META[bg_path.name], filename=bg_path.name, path=str(bg_path))
+    stem = re.sub(r"^\d+-", "", bg_path.stem).replace("-", " ").replace("_", " ").strip()
+    return {
+        "filename": bg_path.name,
+        "path": str(bg_path),
+        "source": "local",
+        "source_short": "Wallpaper",
+        "source_label": "Local Wallpaper",
+        "title": stem.title() if stem else bg_path.name,
+        "credit": "",
+        "page_url": "",
+    }
+
+
+def write_current_state(cfg: dict, manifest: dict[str, dict] | None = None) -> dict:
+    cur = get_current_background_path()
+    meta = resolve_wallpaper_meta(cur, manifest)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CURRENT_JSON_PATH.with_suffix(".tmp.json")
+    tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    tmp.replace(CURRENT_JSON_PATH)
+    return meta
+
+
+def _hex_mix(hex_a: str, hex_b: str, ratio: float) -> str:
+    a, b = hex_a.lstrip("#"), hex_b.lstrip("#")
+    ra, ga, ba = int(a[0:2], 16), int(a[2:4], 16), int(a[4:6], 16)
+    rb, gb, bb = int(b[0:2], 16), int(b[2:4], 16), int(b[4:6], 16)
+    return (
+        f"#{int(round(ra * (1 - ratio) + rb * ratio)):02x}"
+        f"{int(round(ga * (1 - ratio) + gb * ratio)):02x}"
+        f"{int(round(ba * (1 - ratio) + bb * ratio)):02x}"
+    )
+
+
+def _build_colors_toml_from_accent(accent_hex: str) -> str:
+    h_str = accent_hex.lstrip("#")
+    r, g, b = [int(h_str[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+    h, _, s = colorsys.rgb_to_hls(r, g, b)
+    s = max(0.55, min(0.90, s))
+    ar, ag, ab = colorsys.hls_to_rgb(h, 0.68, s)
+    accent = f"#{int(ar*255):02x}{int(ag*255):02x}{int(ab*255):02x}"
+    br_r, br_g, br_b = colorsys.hls_to_rgb(h, 0.08, min(0.30, s * 0.4))
+    bg = f"#{int(br_r*255):02x}{int(br_g*255):02x}{int(br_b*255):02x}"
+
+    def shift_hue(deg: float, light: float = 0.68, sat: float = 0.72) -> str:
+        cr, cg, cb = colorsys.hls_to_rgb((h + deg / 360.0) % 1.0, light, sat)
+        return f"#{int(cr*255):02x}{int(cg*255):02x}{int(cb*255):02x}"
+
+    return f"""# Auto-generated from active Picture of the Day by Ephemeris
+mode = "dark"
+
+accent = "{accent}"
+selection = "{_hex_mix(bg, accent, 0.22)}"
+muted = "{_hex_mix(bg, '#dce4f0', 0.35)}"
+
+background = "{bg}"
+dark_background = "{_hex_mix(bg, '#000000', 0.30)}"
+darker_background = "{_hex_mix(bg, '#000000', 0.55)}"
+lighter_background = "{_hex_mix(bg, accent, 0.14)}"
+
+foreground = "#dce3ee"
+dark_foreground = "#8391a8"
+light_foreground = "#e8edf5"
+bright_foreground = "#f4f7fb"
+
+red = "#f7768e"
+orange = "{shift_hue(28, 0.68, 0.78)}"
+yellow = "{shift_hue(48, 0.72, 0.74)}"
+green = "{shift_hue(130, 0.68, 0.65)}"
+cyan = "{accent}"
+blue = "{shift_hue(-18, 0.68, 0.76)}"
+magenta = "{shift_hue(65, 0.70, 0.72)}"
+brown = "{shift_hue(35, 0.55, 0.55)}"
+
+bright_red = "#ff8fa3"
+bright_yellow = "{shift_hue(48, 0.78, 0.80)}"
+bright_green = "{shift_hue(130, 0.75, 0.72)}"
+bright_cyan = "{_hex_mix(accent, '#ffffff', 0.25)}"
+bright_blue = "{shift_hue(-18, 0.76, 0.82)}"
+bright_magenta = "{shift_hue(65, 0.78, 0.78)}"
+"""
+
+
+def adapt_palette_from_wallpaper(image_path: Path, cfg: dict, mode_override: str | None = None) -> bool:
+    theme_dir = get_theme_dir(cfg)
+    theme_dir.mkdir(parents=True, exist_ok=True)
+    colors_path = theme_dir / "colors.toml"
+    default_backup = theme_dir / "colors.default.toml"
+    if colors_path.is_file() and not default_backup.is_file():
+        shutil.copyfile(colors_path, default_backup)
+
+    extract_mode = mode_override or str(cfg.get("aether_extract_mode", "normal"))
+    wrote_colors = False
+    aether_bin = shutil.which("aether")
+    if aether_bin:
+        with tempfile.TemporaryDirectory(prefix="ephemeris_aether_") as tmpdir:
+            res = subprocess.run(
+                [aether_bin, "--generate", str(image_path), "--extract-mode", extract_mode, "--no-apply", "--output", tmpdir],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            gen_colors = Path(tmpdir) / "colors.toml"
+            if res.returncode == 0 and gen_colors.is_file():
+                shutil.copyfile(gen_colors, colors_path)
+                wrote_colors = True
+
+    if not wrote_colors:
+        accent = "#7dcfff"
+        try:
+            from PIL import Image  # type: ignore
+
+            with Image.open(image_path) as im:
+                small = im.convert("RGB").resize((64, 64))
+                best_score = -1.0
+                for r, g, b in small.getdata():
+                    _, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+                    score = s * (1.0 - abs(l - 0.55))
+                    if score > best_score:
+                        best_score = score
+                        accent = f"#{r:02x}{g:02x}{b:02x}"
+        except Exception:
+            pass
+        colors_path.write_text(_build_colors_toml_from_accent(accent), encoding="utf-8")
+        wrote_colors = True
+
+    target_theme = get_target_theme_name(cfg)
+    if wrote_colors and get_active_omarchy_theme() == target_theme and shutil.which("omarchy"):
+        subprocess.run(
+            ["omarchy", "theme", "set", target_theme],
+            env={**os.environ, "OMARCHY_THEME_WAIT": "1"},
+            check=False,
+            timeout=45,
+        )
+        set_omarchy_background(image_path)
+    return wrote_colors
+
+
+def _download_first_valid(
+    candidates: list[CandidateImage],
+    slot: int,
+    source: str,
+    today: dt.date,
+    bg_dir: Path,
+    cfg: dict,
+    seen_hashes: set[str],
+) -> dict | None:
+    min_w = int(cfg.get("min_width", 1600))
+    max_edge = int(cfg.get("max_edge", 5120))
+    landscape_only = bool(cfg.get("landscape_only", True))
+    prefer_webp = bool(cfg.get("prefer_webp", True))
+    webp_q = int(cfg.get("webp_quality", 90))
+    slug = source.replace("_", "-")
+    dest_stem = bg_dir / f"{slot}-{slug}-{today.isoformat()}"
+
+    for cand in candidates:
+        for url in cand.urls:
+            try:
+                raw = http_get(url, timeout=30, browser_ua=(source in ("bing", "spotlight", "wallhaven")))
+                if len(raw) < 65536:
+                    continue
+                dims = parse_image_dimensions(raw)
+                if not dims:
+                    continue
+                w, h, ext = dims
+                if w < min_w or (landscape_only and w < h):
+                    continue
+                digest = hashlib.sha256(raw).hexdigest()
+                if digest in seen_hashes:
+                    continue
+                out_path, final_w, final_h = transcode_and_cap_image(
+                    raw, ext, w, h, dest_stem, max_edge=max_edge, prefer_webp=prefer_webp, webp_quality=webp_q
+                )
+                seen_hashes.add(digest)
+                return {
+                    "filename": out_path.name,
+                    "path": str(out_path),
+                    "slot": slot,
+                    "source": source,
+                    "source_short": PROVIDER_SHORT_NAMES.get(source, source),
+                    "source_label": PROVIDER_DESCRIPTIONS.get(source, source).split("(")[0].strip(),
+                    "date": today.isoformat(),
+                    "title": cand.title,
+                    "credit": cand.credit,
+                    "page_url": cand.page_url,
+                    "summary": cand.summary,
+                    "image_url": url,
+                    "width": final_w,
+                    "height": final_h,
+                    "sha256": digest,
+                }
+            except Exception:
+                continue
+    return None
+
+
+def prune_old_wallpapers(bg_dir: Path, manifest: dict[str, dict], today: dt.date, keep_days: int) -> None:
+    cutoff = today - dt.timedelta(days=max(0, keep_days - 1))
+    date_pat = re.compile(r"-(\d{4}-\d{2}-\d{2})\.[a-z0-9]+$", re.I)
+    for file_path in list(bg_dir.iterdir()):
+        if not file_path.is_file():
+            continue
+        m = date_pat.search(file_path.name)
+        if not m:
+            continue
+        try:
+            f_date = dt.date.fromisoformat(m.group(1))
+        except ValueError:
+            continue
+        if f_date < cutoff:
+            file_path.unlink(missing_ok=True)
+            manifest.pop(file_path.name, None)
+
+
+def cmd_sync(args: argparse.Namespace, cfg: dict) -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    bg_dir = get_backgrounds_dir(cfg)
+    bg_dir.mkdir(parents=True, exist_ok=True)
+
+    with LOCK_PATH.open("w") as lock_fh:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+
+        today = dt.date.today()
+        enabled = (
+            [args.source]
+            if args.source
+            else [str(s) for s in cfg.get("enabled_sources", DEFAULT_CONFIG["enabled_sources"])]
+        )
+        enabled = [s for s in enabled if s in PROVIDERS]
+        if not enabled:
+            print("No valid enabled_sources configured.", file=sys.stderr)
+            return 1
+
+        manifest = load_manifest()
+        existing_today: dict[str, Path] = {}
+        for idx, source in enumerate(enabled, start=1):
+            slug = source.replace("_", "-")
+            matches = sorted(bg_dir.glob(f"{idx}-{slug}-{today.isoformat()}.*"))
+            if matches and not args.force:
+                existing_today[source] = matches[0]
+
+        to_fetch = [(idx, s) for idx, s in enumerate(enabled, start=1) if s not in existing_today]
+        fetched: dict[str, list[CandidateImage]] = {}
+        if to_fetch:
+            with ThreadPoolExecutor(max_workers=min(6, len(to_fetch))) as pool:
+                fut_map = {pool.submit(PROVIDERS[s], cfg, today): (idx, s) for idx, s in to_fetch}
+                for fut in as_completed(fut_map):
+                    _, s = fut_map[fut]
+                    try:
+                        fetched[s] = fut.result()
+                    except Exception as exc:
+                        print(f"[{s}] fetch error: {exc}", file=sys.stderr)
+                        fetched[s] = []
+
+        seen_hashes: set[str] = {
+            str(entry.get("sha256"))
+            for name, entry in manifest.items()
+            if entry.get("date") == today.isoformat() and (bg_dir / name).is_file() and entry.get("sha256")
+        }
+
+        for idx, source in enumerate(enabled, start=1):
+            if source in existing_today:
+                print(f"[{idx}] {source}: up-to-date ({existing_today[source].name})")
+                continue
+            cands = fetched.get(source, [])
+            if not cands:
+                continue
+            rec = _download_first_valid(cands, idx, source, today, bg_dir, cfg, seen_hashes)
+            if rec:
+                manifest[rec["filename"]] = rec
+                print(f"[{idx}] {source}: saved {rec['filename']} ({rec['width']}x{rec['height']}) — {rec['title']}")
+
+        prune_old_wallpapers(bg_dir, manifest, today, int(cfg.get("keep_days", 1)))
+        save_manifest(manifest)
+
+        todays_sorted = sorted(p for p in bg_dir.glob(f"*-{today.isoformat()}.*") if p.is_file())
+        target_theme = get_target_theme_name(cfg)
+        active_theme = get_active_omarchy_theme()
+        on_sync = str(cfg.get("on_sync", "primary"))
+        should_adapt = bool(args.adapt or cfg.get("adapt_colors", False))
+
+        if active_theme == target_theme and todays_sorted:
+            chosen: Path | None = None
+            if on_sync == "primary":
+                chosen = todays_sorted[0]
+                set_omarchy_background(chosen)
+            elif on_sync == "next":
+                chosen = cycle_omarchy_background(1, cfg)
+            else:
+                chosen = get_current_background_path()
+
+            if should_adapt and chosen and chosen.is_file():
+                adapt_palette_from_wallpaper(chosen, cfg)
+
+            write_current_state(cfg, manifest)
+
+            if bool(cfg.get("notify", True)) and chosen and on_sync in ("primary", "next"):
+                meta = resolve_wallpaper_meta(chosen, manifest)
+                send_notification(
+                    str(meta.get("source_label") or "Ephemeris"),
+                    f"{meta.get('title', chosen.name)}\n{meta.get('credit', '')}".strip(),
+                    chosen,
+                )
+        else:
+            write_current_state(cfg, manifest)
+        return 0
+
+
+def _step_wallpaper(step: int, adapt_flag: bool, cfg: dict) -> int:
+    chosen = cycle_omarchy_background(step, cfg)
+    if not chosen:
+        print("Unable to switch Omarchy wallpaper.", file=sys.stderr)
+        return 1
+    if bool(adapt_flag or cfg.get("adapt_colors", False)) and chosen.is_file():
+        adapt_palette_from_wallpaper(chosen, cfg)
+    manifest = load_manifest()
+    meta = write_current_state(cfg, manifest)
+    if bool(cfg.get("notify", True)):
+        send_notification(
+            str(meta.get("source_label") or "Ephemeris"),
+            f"{meta.get('title', chosen.name)}\n{meta.get('credit', '')}".strip(),
+            chosen,
+        )
+    return 0
+
+
+def cmd_next(args: argparse.Namespace, cfg: dict) -> int:
+    return _step_wallpaper(1, bool(args.adapt), cfg)
+
+
+def cmd_prev(args: argparse.Namespace, cfg: dict) -> int:
+    return _step_wallpaper(-1, bool(args.adapt), cfg)
+
+
+def cmd_bar_json(args: argparse.Namespace, cfg: dict) -> int:
+    today = dt.date.today()
+    bg_dir = get_backgrounds_dir(cfg)
+    has_today = any(bg_dir.glob(f"*-{today.isoformat()}.*")) if bg_dir.is_dir() else False
+
+    cur = get_current_background_path()
+    manifest = load_manifest()
+    meta = resolve_wallpaper_meta(cur, manifest)
+
+    src_short = str(meta.get("source_short") or "POTD")
+    title = str(meta.get("title") or (cur.stem if cur else "Ephemeris"))
+    credit = str(meta.get("credit") or "")
+    date_str = str(meta.get("date") or today.isoformat())
+    w = meta.get("width")
+    h = meta.get("height")
+    summary = str(meta.get("summary") or "")
+
+    if args.no_title:
+        label = ""
+    elif args.no_source or not src_short:
+        label = title
+    else:
+        label = f"{src_short}: {title}"
+
+    max_len = max(8, int(args.max_length))
+    if len(label) > max_len:
+        label = label[: max_len - 1].rstrip() + "…"
+
+    text_with_icon = f"󰋩 {label}".strip() if label else "󰋩"
+
+    tt_lines = [title]
+    src_line = f"{meta.get('source_label') or src_short} • {date_str}"
+    if w and h:
+        src_line += f" ({w}×{h})"
+    tt_lines.append(src_line)
+    if credit:
+        tt_lines.append(f"Credit: {credit}")
+    if summary:
+        snip = summary[:180].rstrip() + ("…" if len(summary) > 180 else "")
+        tt_lines.append(f"\n{snip}")
+    tt_lines.append("\nLeft: Open story • Middle/Scroll: Next/Prev • Right: Menu / Info")
+
+    payload = {
+        "text": text_with_icon,
+        "label": label,
+        "tooltip": "\n".join(tt_lines),
+        "alt": str(meta.get("source") or "ephemeris"),
+        "class": "ephemeris",
+        "title": title,
+        "source": src_short,
+        "credit": credit,
+        "page_url": str(meta.get("page_url") or ""),
+        "needs_sync": not has_today,
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def cmd_info(args: argparse.Namespace, cfg: dict) -> int:
+    cur = get_current_background_path()
+    meta = resolve_wallpaper_meta(cur)
+    if args.json:
+        print(json.dumps(meta, indent=2, ensure_ascii=False))
+        return 0
+    if not cur:
+        print("No active Omarchy background symlink found.", file=sys.stderr)
+        return 1
+    print(f"Source : {meta.get('source_label', meta.get('source'))} ({meta.get('date', 'built-in')})")
+    print(f"Title  : {meta.get('title')}")
+    if meta.get("credit"):
+        print(f"Credit : {meta.get('credit')}")
+    if meta.get("width") and meta.get("height"):
+        print(f"Size   : {meta.get('width')}x{meta.get('height')} ({cur.name})")
+    if meta.get("page_url"):
+        print(f"Story  : {meta.get('page_url')}")
+    if meta.get("summary"):
+        print(f"Notes  : {meta.get('summary')}")
+    if args.notify:
+        send_notification(
+            str(meta.get("source_label") or "Ephemeris"),
+            f"{meta.get('title')}\n{meta.get('credit', '')}".strip(),
+            cur,
+        )
+    return 0
+
+
+def cmd_menu_or_info(args: argparse.Namespace, cfg: dict) -> int:
+    menu_ext = XDG_CONFIG / "omarchy" / "extensions" / "omarchy-menu.jsonc"
+    if shutil.which("omarchy") and menu_ext.is_file():
+        txt = menu_ext.read_text(encoding="utf-8", errors="replace")
+        if '"style.ephemeris"' in txt:
+            res = subprocess.run(["omarchy", "menu", "toggle", "style.ephemeris"], check=False, timeout=5)
+            if res.returncode == 0:
+                return 0
+    ns = argparse.Namespace(notify=True, json=False)
+    return cmd_info(ns, cfg)
+
+
+def cmd_open(args: argparse.Namespace, cfg: dict) -> int:
+    cur = get_current_background_path()
+    meta = resolve_wallpaper_meta(cur)
+    url = str(meta.get("page_url") or meta.get("image_url") or "")
+    if not url:
+        return 1
+    for launcher in ("omarchy-launch-browser", "xdg-open"):
+        bin_p = shutil.which(launcher)
+        if bin_p:
+            subprocess.Popen([bin_p, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            break
+    print(url)
+    return 0
+
+
+def cmd_adapt(args: argparse.Namespace, cfg: dict) -> int:
+    cur = Path(args.image).expanduser().resolve() if args.image else get_current_background_path()
+    if not cur or not cur.is_file():
+        print("No active wallpaper image found.", file=sys.stderr)
+        return 1
+    ok = adapt_palette_from_wallpaper(cur, cfg, mode_override=args.mode)
+    print(f"Updated {get_theme_dir(cfg) / 'colors.toml'} from {cur.name}")
+    return 0 if ok else 1
+
+
+def cmd_reset_colors(args: argparse.Namespace, cfg: dict) -> int:
+    theme_dir = get_theme_dir(cfg)
+    backup = theme_dir / "colors.default.toml"
+    target = theme_dir / "colors.toml"
+    if not backup.is_file():
+        print(f"No backup palette at {backup}.", file=sys.stderr)
+        return 1
+    shutil.copyfile(backup, target)
+    target_theme = get_target_theme_name(cfg)
+    if get_active_omarchy_theme() == target_theme and shutil.which("omarchy"):
+        cur = get_current_background_path()
+        subprocess.run(
+            ["omarchy", "theme", "set", target_theme],
+            env={**os.environ, "OMARCHY_THEME_WAIT": "1"},
+            check=False,
+            timeout=45,
+        )
+        if cur and cur.is_file():
+            set_omarchy_background(cur)
+    print("Restored Observatory Dark colors.toml.")
+    return 0
+
+
+def cmd_sources(args: argparse.Namespace, cfg: dict) -> int:
+    enabled = [str(s) for s in cfg.get("enabled_sources", [])]
+    for name, desc in PROVIDER_DESCRIPTIONS.items():
+        slot = f"#{enabled.index(name) + 1}" if name in enabled else "off"
+        print(f"  [{slot:>3}] {name:<11} {desc}")
+    return 0
+
+
+def _strip_jsonc(raw: str) -> str:
+    # Remove // line comments and /* */ block comments outside JSON strings
+    out: list[str] = []
+    i, n = 0, len(raw)
+    in_str = False
+    esc = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+                i += 1
+            elif raw[i : i + 2] == "//":
+                while i < n and raw[i] != "\n":
+                    i += 1
+            elif raw[i : i + 2] == "/*":
+                i += 2
+                while i < n - 1 and raw[i : i + 2] != "*/":
+                    i += 1
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+    cleaned = "".join(out)
+    cleaned = re.sub(r",(\s*[}\]])", r"\1", cleaned)
+    return cleaned.strip() or "{}"
+
+
+def cmd_merge_menu(args: argparse.Namespace, cfg: dict) -> int:
+    """Safely merges or removes `style.ephemeris.*` entries in omarchy-menu.jsonc."""
+    menu_file = XDG_CONFIG / "omarchy" / "extensions" / "omarchy-menu.jsonc"
+    menu_file.parent.mkdir(parents=True, exist_ok=True)
+    data: dict = {}
+    if menu_file.is_file():
+        try:
+            data = json.loads(_strip_jsonc(menu_file.read_text(encoding="utf-8")))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception as exc:
+            print(f"Skipping omarchy-menu.jsonc merge (could not parse existing JSONC): {exc}", file=sys.stderr)
+            return 1
+
+    if args.remove:
+        keys = [k for k in data if k == "style.ephemeris" or k.startswith("style.ephemeris.")]
+        for k in keys:
+            data.pop(k, None)
+    else:
+        cli_cmd = str(args.cli_path or (Path.home() / ".local/bin/ephemeris"))
+        entries = {
+            "style.ephemeris": {"icon": "󰋩", "label": "Ephemeris (POTD)", "title": "Ephemeris"},
+            "style.ephemeris.next": {"icon": "󰒭", "label": "Next Picture of the Day", "action": f"{cli_cmd} next"},
+            "style.ephemeris.prev": {"icon": "󰒮", "label": "Previous Picture of the Day", "action": f"{cli_cmd} prev"},
+            "style.ephemeris.info": {"icon": "󰋼", "label": "Photo Title & Credit", "action": f"{cli_cmd} info --notify"},
+            "style.ephemeris.open": {"icon": "󰖟", "label": "Open Story in Browser", "action": f"{cli_cmd} open"},
+            "style.ephemeris.sync": {"icon": "󰑐", "label": "Sync Daily Feeds Now", "action": f"{cli_cmd} sync --force"},
+            "style.ephemeris.adapt": {"icon": "󰏘", "label": "Adapt Palette to Photo", "action": f"{cli_cmd} adapt"},
+            "style.ephemeris.reset": {"icon": "󰁯", "label": "Restore Observatory Dark", "action": f"{cli_cmd} reset-colors"},
+        }
+        data.update(entries)
+
+    header = "// Managed user extensions for the Omarchy Menu (Super + Space)\n"
+    menu_file.write_text(header + json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ephemeris", description="Ephemeris Picture of the Day manager for Omarchy.")
+    p.add_argument("--config", type=Path, default=None, help="Path to ephemeris.toml")
+    sub = p.add_subparsers(dest="command")
+
+    p_sync = sub.add_parser("sync", help="Download today's Pictures of the Day")
+    p_sync.add_argument("--force", action="store_true")
+    p_sync.add_argument("--source", choices=sorted(PROVIDERS.keys()))
+    p_sync.add_argument("--adapt", action="store_true")
+
+    p_next = sub.add_parser("next", help="Cycle to next wallpaper with notification")
+    p_next.add_argument("--adapt", action="store_true")
+
+    p_prev = sub.add_parser("prev", help="Cycle to previous wallpaper with notification")
+    p_prev.add_argument("--adapt", action="store_true")
+
+    p_bar = sub.add_parser("bar-json", help="Emit JSON status for Quickshell bar widget / Waybar")
+    p_bar.add_argument("--max-length", type=int, default=34)
+    p_bar.add_argument("--no-source", action="store_true")
+    p_bar.add_argument("--no-title", action="store_true")
+
+    p_info = sub.add_parser("info", help="Show active photo metadata")
+    p_info.add_argument("--notify", action="store_true")
+    p_info.add_argument("--json", action="store_true")
+
+    sub.add_parser("menu-or-info", help="Toggle Omarchy Ephemeris menu or show info notification")
+    sub.add_parser("open", help="Open active photo's web story in browser")
+
+    p_adapt = sub.add_parser("adapt", help="Extract colors.toml from active photo via Aether")
+    p_adapt.add_argument("--mode", default=None)
+    p_adapt.add_argument("--image", default=None)
+
+    sub.add_parser("reset-colors", help="Restore Observatory Dark colors.toml")
+    sub.add_parser("sources", help="List all built-in Picture of the Day sources")
+
+    p_menu = sub.add_parser("merge-menu", help="Merge or remove Super+Space menu entries")
+    p_menu.add_argument("--remove", action="store_true")
+    p_menu.add_argument("--cli-path", default=None)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cfg = load_config(args.config)
+    cmd = args.command or "sync"
+    dispatch = {
+        "sync": cmd_sync,
+        "next": cmd_next,
+        "prev": cmd_prev,
+        "bar-json": cmd_bar_json,
+        "info": cmd_info,
+        "menu-or-info": cmd_menu_or_info,
+        "open": cmd_open,
+        "adapt": cmd_adapt,
+        "reset-colors": cmd_reset_colors,
+        "sources": cmd_sources,
+        "merge-menu": cmd_merge_menu,
+    }
+    return dispatch[cmd](args, cfg)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

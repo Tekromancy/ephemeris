@@ -1,0 +1,10 @@
+[Unit]
+Description=Rotate Ephemeris wallpaper every 3 hours
+
+[Timer]
+OnActiveSec=3h
+OnUnitActiveSec=3h
+Persistent=false
+
+[Install]
+WantedBy=timers.target

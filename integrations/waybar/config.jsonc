@@ -1,0 +1,14 @@
+{
+  // Add `"custom/ephemeris"` to `modules-center` or `modules-right` in ~/.config/waybar/config.jsonc
+  "custom/ephemeris": {
+    "exec": "~/.local/bin/ephemeris bar-json --max-length 36",
+    "return-type": "json",
+    "interval": 5,
+    "on-click": "~/.local/bin/ephemeris open",
+    "on-click-middle": "~/.local/bin/ephemeris next",
+    "on-click-right": "~/.local/bin/ephemeris info --notify",
+    "on-scroll-up": "~/.local/bin/ephemeris prev",
+    "on-scroll-down": "~/.local/bin/ephemeris next",
+    "tooltip": true
+  }
+}

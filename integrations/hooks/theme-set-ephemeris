@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# ~/.config/omarchy/hooks/theme-set-ephemeris
+set -euo pipefail
+
+[[ "${1:-}" == "ephemeris" ]] || exit 0
+EPHEMERIS_BIN="${HOME}/.local/bin/ephemeris"
+[[ -x "${EPHEMERIS_BIN}" ]] || exit 0
+
+TODAY="$(date +%F)"
+BG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/backgrounds/ephemeris"
+
+if ! compgen -G "${BG_DIR}/*-${TODAY}.*" > /dev/null 2>&1; then
+  nohup "${EPHEMERIS_BIN}" sync >/dev/null 2>&1 &
+fi

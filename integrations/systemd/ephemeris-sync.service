@@ -1,0 +1,10 @@
+[Unit]
+Description=Ephemeris daily Picture-of-the-Day wallpaper sync for Omarchy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=OMARCHY_THEME_WAIT=1
+Environment=PATH=%h/.local/bin:%h/.local/share/omarchy/bin:/usr/local/bin:/usr/bin
+ExecStart=%h/.local/bin/ephemeris sync

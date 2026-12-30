@@ -1,0 +1,14 @@
+/* Add to ~/.config/waybar/style.css */
+#custom-ephemeris {
+  background-color: rgba(13, 17, 23, 0.78);
+  color: #d8dee9;
+  border: 1px solid rgba(125, 207, 255, 0.28);
+  border-radius: 8px;
+  padding: 0 10px;
+  margin: 2px 4px;
+}
+
+#custom-ephemeris:hover {
+  background-color: rgba(125, 207, 255, 0.16);
+  border-color: #7dcfff;
+}

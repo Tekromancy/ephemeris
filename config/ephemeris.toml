@@ -1,0 +1,60 @@
+# Ephemeris Picture-of-the-Day configuration
+# Installed at ~/.config/omarchy/ephemeris.toml
+
+# Target Omarchy theme directory (`~/.config/omarchy/backgrounds/<theme_name>`)
+# Set `follow_active_theme = true` if you want Ephemeris to inject daily wallpapers
+# into whichever Omarchy theme you currently have active instead of just `ephemeris`.
+theme_name = "ephemeris"
+follow_active_theme = false
+
+# Enabled daily sources in exact picker/cycle order (`1-`, `2-`, `3-`...).
+# Bing is #1 so morning syncs start with Bing Picture of the Day.
+# Built-in providers:
+#   "bing"       - Bing Picture of the Day (4K UHD)
+#   "nasa_apod"  - NASA Astronomy Picture of the Day (science.nasa.gov API + RSS)
+#   "nasa_iotd"  - NASA Image of the Day (official mission/space feed)
+#   "nasa_earth" - NASA Earth Observatory (daily satellite imagery of Earth)
+#   "wikimedia"  - Wikimedia Commons Picture of the Day (4K / full-res)
+#   "eso_webb"   - ESA/Webb & ESO Southern Observatory releases
+#   "artic"      - Art Institute of Chicago Open Access daily landscape masterwork
+#   "spotlight"  - Windows Spotlight 4K daily landscape photography
+#   "wallhaven"  - Wallhaven Top-of-the-Day (SFW 16:9/16:10 1440p+ general)
+enabled_sources = [
+  "bing",
+  "nasa_apod",
+  "nasa_iotd",
+  "nasa_earth",
+  "wikimedia",
+  "eso_webb",
+  "artic",
+  "spotlight",
+]
+
+bing_market = "en-US"
+nasa_api_key = ""
+wallhaven_query = "landscape OR nature OR space"
+
+# Omarchy caps theme stills at 6144px on the long edge for Qt6 WebP memory efficiency.
+min_width = 1600
+max_edge = 5120
+landscape_only = true
+prefer_webp = true
+webp_quality = 90
+
+# Number of days of wallpapers to keep in the picker (1 = today's fresh lineup only; 7 = rolling week)
+keep_days = 1
+
+# Action when `ephemeris sync` completes while the target theme is active:
+#   "primary" - Apply slot #1 (Bing Picture of the Day)
+#   "keep"    - Download quietly without changing current wallpaper
+#   "next"    - Advance to next wallpaper
+on_sync = "primary"
+
+# Dynamic palette extraction:
+#   false    - Keep Observatory Dark colors.toml
+#   "aether" - Retint colors.toml from active photo via Omarchy's Aether CLI
+adapt_colors = false
+aether_extract_mode = "normal"
+
+# Send desktop notifications via notify-send on sync/next/prev
+notify = true

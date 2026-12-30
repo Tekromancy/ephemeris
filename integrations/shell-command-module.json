@@ -1,0 +1,8 @@
+{
+  "id": "ephemeris",
+  "type": "command",
+  "exec": "~/.local/bin/ephemeris bar-json",
+  "interval": 5,
+  "tooltip": "Ephemeris Picture of the Day",
+  "onClick": "~/.local/bin/ephemeris open"
+}
