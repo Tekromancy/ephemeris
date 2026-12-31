@@ -22,13 +22,48 @@ BarWidget {
     readonly property int autoSyncHours: (!root.settings || root.settings.autoSyncHours === undefined)
         ? 6 : Math.max(0, Number(root.settings.autoSyncHours))
 
+    readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
+    readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
+    readonly property bool syncRunning: syncProc.running
+
+    property var statusData: ({})
     property string labelText: "Ephemeris"
-    property string tooltipContent: "Ephemeris Picture of the Day\nLeft-click: Open story • Middle/Scroll: Cycle • Right-click: Menu / Details"
+    property string tooltipContent: "Ephemeris Picture of the Day\nLeft-click: Observatory panel • Middle/Scroll: Cycle • Right-click: Menu"
     property double lastWheelMs: 0
     property double lastAutoSyncMs: 0
 
     implicitWidth: button.implicitWidth
     implicitHeight: button.implicitHeight
+
+    function open() {
+        if (panelLoader.item)
+            panelLoader.item.open();
+    }
+
+    function close() {
+        if (panelLoader.item)
+            panelLoader.item.close();
+    }
+
+    function toggle() {
+        if (panelLoader.item)
+            panelLoader.item.toggle();
+    }
+
+    function closeForPopoutSwitch() {
+        if (panelLoader.item)
+            panelLoader.item.closeForPopoutSwitch();
+    }
+
+    function injectPanel() {
+        if (!panelLoader.item)
+            return;
+        panelLoader.item.bar = root.bar;
+        panelLoader.item.anchorItem = button;
+        panelLoader.item.hostWidget = root;
+    }
+
+    onBarChanged: root.injectPanel()
 
     function buildStatusArgs() {
         var args = ["python3", root.cliPath, "bar-json", "--max-length", String(root.maxLength)]
@@ -49,6 +84,19 @@ BarWidget {
         actionProc.running = true
     }
 
+    function selectWallpaper(filename) {
+        if (actionProc.running || !filename) return
+        actionProc.command = ["python3", root.cliPath, "set", String(filename)]
+        actionProc.running = true
+    }
+
+    function triggerForceSync() {
+        if (syncProc.running) return
+        root.lastAutoSyncMs = Date.now()
+        syncProc.command = ["python3", root.cliPath, "sync", "--force"]
+        syncProc.running = true
+    }
+
     function maybeAutoSync(needsSync) {
         if (root.autoSyncHours <= 0 || syncProc.running) return
         var now = Date.now()
@@ -67,6 +115,17 @@ BarWidget {
     onShowSourceChanged: root.refreshStatus()
     onShowTitleChanged: root.refreshStatus()
     onMaxLengthChanged: root.refreshStatus()
+
+    Loader {
+        id: panelLoader
+        active: true
+        source: Qt.resolvedUrl("Panel.qml")
+        visible: false
+        onLoaded: {
+            root.injectPanel();
+            Qt.callLater(root.injectPanel);
+        }
+    }
 
     // Poll active Omarchy wallpaper symlink every 5s (paused under fullscreen apps)
     Timer {
@@ -113,6 +172,7 @@ BarWidget {
             if (!raw) return
             try {
                 var parsed = JSON.parse(raw)
+                root.statusData = parsed
                 if (parsed.label !== undefined) {
                     root.labelText = String(parsed.label)
                 } else if (parsed.text !== undefined) {
@@ -152,7 +212,7 @@ BarWidget {
         tooltipText: root.tooltipContent
         onPressed: function(mouseButton) {
             if (mouseButton === Qt.LeftButton) {
-                root.runAction("open")
+                root.toggle()
             } else if (mouseButton === Qt.MiddleButton) {
                 root.runAction("next")
             } else if (mouseButton === Qt.RightButton) {

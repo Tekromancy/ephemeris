@@ -8,7 +8,7 @@
 
 ## Quick Install (Theme + Top-Bar Widget)
 
-Because `Tekromancy/ephemeris` includes both the declarative root theme assets (`colors.toml`, `backgrounds/`, `preview.png`) and the Omarchy 4.6+ Quickshell plugin contract (`manifest.json`, `BarWidget.qml`), you can install either or both directly from this repository:
+Because `Tekromancy/ephemeris` includes both the declarative root theme assets (`colors.toml`, `backgrounds/`, `preview.png`) and the Omarchy 4.6+ Quickshell plugin contract (`manifest.json`, `BarWidget.qml`, `Panel.qml`), you can install either or both directly from this repository:
 
 ```bash
 # 1. Install and activate the Observatory Dark theme (installs as 'ephemeris')
@@ -52,7 +52,7 @@ Oversized 8K–14K telescope and museum scans are normalized to `<= 5120px` sing
 - **Horizontal & Vertical Bars**: Displays `󰋩  <Source>: <Photo Title>` on horizontal bars and compact `󰋩` on vertical bars, adapting cleanly to transparent Omarchy 4.6 bars via `WidgetButton`.
 - **Interactions**:
   - **Hover**: Full photo title, source, date, resolution, credit, and story excerpt.
-  - **Left-click**: Opens the photo's web story or NASA explanation in your browser.
+  - **Left-click**: Opens the **Observatory Popout Panel** (`Panel.qml`) with a 16:9 live local thumbnail, full title/credit/story summary, clickable source pills to jump straight to any of today's synced feeds (`ephemeris set <filename>`), **Favorite** (`~/Pictures/Ephemeris/` via `ephemeris favorite`), **Story**, **Sync**, and **Tint** buttons.
   - **Middle-click or Scroll wheel**: Cycles next/previous Picture of the Day with desktop notifications.
   - **Right-click**: Toggles the native Omarchy `Style > Ephemeris` menu (or triggers an info notification).
 - **Move bar section**:

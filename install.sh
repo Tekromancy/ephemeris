@@ -75,6 +75,7 @@ if [[ "${SCRIPT_DIR}" != "${PLUGIN_DEST}" && ! -d "${PLUGIN_DEST}/.git" ]]; then
     sed -i "s/"com.tekromancy.ephemeris"/"${PLUGIN_ID}"/g" "${PLUGIN_DEST}/manifest.json"
   fi
   cp -f "${SCRIPT_DIR}/BarWidget.qml" "${PLUGIN_DEST}/BarWidget.qml"
+  cp -f "${SCRIPT_DIR}/Panel.qml" "${PLUGIN_DEST}/Panel.qml"
   cp -f "${SCRIPT_DIR}/preview.png" "${PLUGIN_DEST}/preview.png"
   cp -f "${SCRIPT_DIR}/bin/ephemeris" "${PLUGIN_DEST}/bin/ephemeris"
   chmod +x "${PLUGIN_DEST}/bin/ephemeris"

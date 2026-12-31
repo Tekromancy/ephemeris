@@ -31,7 +31,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 USER_AGENT = (
-    "omarchy-ephemeris/1.0.2 (+https://themes.omarchy.org; Linux Hyprland POTD; Python-urllib)"
+    "omarchy-ephemeris/1.1.0 (+https://themes.omarchy.org; Linux Hyprland POTD; Python-urllib)"
 )
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -40,6 +40,7 @@ BROWSER_UA = (
 
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
 XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+FAVORITES_DIR = Path(os.environ.get("XDG_PICTURES_DIR", Path.home() / "Pictures")) / "Ephemeris"
 
 DEFAULT_CONFIG_PATH = XDG_CONFIG / "omarchy" / "ephemeris.toml"
 STATE_DIR = XDG_STATE / "omarchy" / "ephemeris"
@@ -1429,6 +1430,66 @@ def cmd_prev(args: argparse.Namespace, cfg: dict) -> int:
     return _step_wallpaper(-1, bool(args.adapt), cfg)
 
 
+def cmd_set(args: argparse.Namespace, cfg: dict) -> int:
+    """Switches directly to a named wallpaper in the active theme lineup."""
+    raw_arg = str(args.filename or "").strip()
+    if not raw_arg or Path(raw_arg).name != raw_arg or raw_arg in {".", ".."}:
+        print("Invalid wallpaper filename.", file=sys.stderr)
+        return 1
+    chosen: Path | None = None
+    for w_path in list_theme_wallpapers(cfg):
+        if w_path.name == raw_arg:
+            chosen = w_path
+            break
+    if not chosen or not chosen.is_file():
+        print(f"Wallpaper not found in active theme lineup: {raw_arg}", file=sys.stderr)
+        return 1
+    if not set_omarchy_background(chosen):
+        print("Unable to switch Omarchy wallpaper.", file=sys.stderr)
+        return 1
+    if bool(args.adapt or cfg.get("adapt_colors", False)):
+        adapt_palette_from_wallpaper(chosen, cfg)
+    manifest = load_manifest()
+    meta = write_current_state(cfg, manifest)
+    if bool(cfg.get("notify", True)):
+        send_notification(
+            str(meta.get("source_label") or "Ephemeris"),
+            f"{meta.get('title', chosen.name)}\n{meta.get('credit', '')}".strip(),
+            chosen,
+        )
+    return 0
+
+
+def cmd_favorite(args: argparse.Namespace, cfg: dict) -> int:
+    """Saves a permanent copy of the active Picture of the Day + metadata to ~/Pictures/Ephemeris/."""
+    cur = get_current_background_path()
+    if not cur or not cur.is_file():
+        print("No active wallpaper image found to favorite.", file=sys.stderr)
+        return 1
+    try:
+        st = cur.stat()
+    except OSError:
+        print("Unable to inspect active wallpaper file.", file=sys.stderr)
+        return 1
+    if st.st_size <= 0 or st.st_size > MAX_IMAGE_BYTES:
+        print(f"Active wallpaper exceeds {MAX_IMAGE_BYTES} byte limit.", file=sys.stderr)
+        return 1
+    FAVORITES_DIR.mkdir(parents=True, exist_ok=True)
+    dest_img = FAVORITES_DIR / cur.name
+    shutil.copy2(cur, dest_img)
+    meta = resolve_wallpaper_meta(cur)
+    sidecar = dest_img.with_suffix(dest_img.suffix + ".json")
+    sidecar.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if bool(cfg.get("notify", True)):
+        send_notification(
+            "Saved to Ephemeris Favorites",
+            f"{meta.get('title', cur.name)}\n{dest_img}",
+            dest_img,
+        )
+    print(dest_img)
+    return 0
+
+
 def cmd_bar_json(args: argparse.Namespace, cfg: dict) -> int:
     today = dt.date.today()
     bg_dir = get_backgrounds_dir(cfg)
@@ -1472,6 +1533,22 @@ def cmd_bar_json(args: argparse.Namespace, cfg: dict) -> int:
         tt_lines.append(f"\n{snip}")
     tt_lines.append("\nLeft: Open story • Middle/Scroll: Next/Prev • Right: Menu / Info")
 
+    walls = list_theme_wallpapers(cfg)
+    cur_name = cur.name if cur else ""
+    lineup: list[dict] = []
+    for w_path in walls[:12]:
+        w_meta = resolve_wallpaper_meta(w_path, manifest)
+        lineup.append(
+            {
+                "filename": w_path.name,
+                "path": str(w_path),
+                "source": _clean_text(str(w_meta.get("source_short") or "Wallpaper")) or "Wallpaper",
+                "title": _clean_text(str(w_meta.get("title") or w_path.stem)) or w_path.stem,
+                "active": bool(cur and (w_path.name == cur_name or w_path == cur)),
+            }
+        )
+
+    fav_exists = bool(cur and (FAVORITES_DIR / cur.name).is_file())
     payload = {
         "text": text_with_icon,
         "label": label,
@@ -1480,7 +1557,14 @@ def cmd_bar_json(args: argparse.Namespace, cfg: dict) -> int:
         "class": "ephemeris",
         "title": title,
         "source": src_short,
+        "source_label": src_label,
+        "date": date_str,
         "credit": credit,
+        "summary": summary[:360],
+        "resolution": f"{w}×{h}" if (w and h) else "",
+        "image_path": str(cur) if (cur and cur.is_file()) else "",
+        "is_favorited": fav_exists,
+        "lineup": lineup,
         "page_url": str(meta.get("page_url") or "") if _is_safe_http_url(str(meta.get("page_url") or "")) else "",
         "needs_sync": not has_today,
     }
@@ -1656,6 +1740,7 @@ def cmd_merge_menu(args: argparse.Namespace, cfg: dict) -> int:
             "style.ephemeris.next": {"icon": "󰒭", "label": "Next Picture of the Day", "action": f"{cli_cmd} next"},
             "style.ephemeris.prev": {"icon": "󰒮", "label": "Previous Picture of the Day", "action": f"{cli_cmd} prev"},
             "style.ephemeris.info": {"icon": "󰋼", "label": "Photo Title & Credit", "action": f"{cli_cmd} info --notify"},
+            "style.ephemeris.favorite": {"icon": "󰋑", "label": "Save Photo to Favorites", "action": f"{cli_cmd} favorite"},
             "style.ephemeris.open": {"icon": "󰖟", "label": "Open Story in Browser", "action": f"{cli_cmd} open"},
             "style.ephemeris.sync": {"icon": "󰑐", "label": "Sync Daily Feeds Now", "action": f"{cli_cmd} sync --force"},
             "style.ephemeris.adapt": {"icon": "󰏘", "label": "Adapt Palette to Photo", "action": f"{cli_cmd} adapt"},
@@ -1683,6 +1768,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_prev = sub.add_parser("prev", help="Cycle to previous wallpaper with notification")
     p_prev.add_argument("--adapt", action="store_true")
+
+    p_set = sub.add_parser("set", help="Activate a specific wallpaper filename from today's lineup")
+    p_set.add_argument("filename", help="Wallpaper basename (e.g. 2-nasa-apod-2026-12-30.webp)")
+    p_set.add_argument("--adapt", action="store_true")
+
+    sub.add_parser("favorite", help="Save active Picture of the Day to ~/Pictures/Ephemeris")
 
     p_bar = sub.add_parser("bar-json", help="Emit JSON status for Quickshell bar widget / Waybar")
     p_bar.add_argument("--max-length", type=int, default=34)
@@ -1718,6 +1809,8 @@ def main(argv: list[str] | None = None) -> int:
         "sync": cmd_sync,
         "next": cmd_next,
         "prev": cmd_prev,
+        "set": cmd_set,
+        "favorite": cmd_favorite,
         "bar-json": cmd_bar_json,
         "info": cmd_info,
         "menu-or-info": cmd_menu_or_info,
