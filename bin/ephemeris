@@ -31,7 +31,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 USER_AGENT = (
-    "omarchy-ephemeris/1.1.0 (+https://themes.omarchy.org; Linux Hyprland POTD; Python-urllib)"
+    "omarchy-ephemeris/1.2.0 (+https://themes.omarchy.org; Linux Hyprland POTD; Python-urllib)"
 )
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -46,6 +46,7 @@ DEFAULT_CONFIG_PATH = XDG_CONFIG / "omarchy" / "ephemeris.toml"
 STATE_DIR = XDG_STATE / "omarchy" / "ephemeris"
 MANIFEST_PATH = STATE_DIR / "manifest.json"
 CURRENT_JSON_PATH = STATE_DIR / "current.json"
+FEED_CACHE_PATH = STATE_DIR / "feed_cache.json"
 LOCK_PATH = STATE_DIR / "sync.lock"
 
 MAX_FEED_BYTES = 2 * 1024 * 1024             # 2 MiB hard ceiling for JSON/RSS/XML feed payloads
@@ -70,6 +71,7 @@ DEFAULT_CONFIG: dict = {
         "wikimedia",
         "eso_webb",
         "artic",
+        "cma",
         "spotlight",
     ],
     "bing_market": "en-US",
@@ -95,6 +97,7 @@ PROVIDER_SHORT_NAMES: dict[str, str] = {
     "wikimedia": "Wikimedia",
     "eso_webb": "ESA/Webb",
     "artic": "ArtIC",
+    "cma": "Cleveland Art",
     "spotlight": "Spotlight",
     "wallhaven": "Wallhaven",
 }
@@ -107,6 +110,7 @@ PROVIDER_DESCRIPTIONS: dict[str, str] = {
     "wikimedia": "Wikimedia Commons Picture of the Day (juried daily photography)",
     "eso_webb": "ESA/Webb & ESO Southern Observatory cosmic releases",
     "artic": "Art Institute of Chicago Open Access daily landscape masterwork",
+    "cma": "Cleveland Museum of Art Open Access CC0 4K landscape paintings",
     "spotlight": "Windows Spotlight 4K daily curated landscape photography",
     "wallhaven": "Wallhaven Top-of-the-Day (SFW 1440p+ 16:9/16:10 community pick)",
 }
@@ -300,6 +304,119 @@ def http_get(
         return bytes(buf)
 
 
+_FEED_CACHE_LOCK = threading.Lock() if "threading" in globals() else None
+
+
+def _load_feed_cache() -> dict[str, dict]:
+    if not FEED_CACHE_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(_read_bounded_local_text(FEED_CACHE_PATH, max_bytes=MAX_LOCAL_FILE_BYTES))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_feed_cache(cache: dict[str, dict]) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        # Keep only the 32 freshest feed cache entries and cap serialized size <= 512 KiB
+        trimmed_keys = sorted(
+            cache.keys(),
+            key=lambda k: float(cache[k].get("ts", 0.0)) if isinstance(cache.get(k), dict) else 0.0,
+            reverse=True,
+        )[:32]
+        trimmed = {k: cache[k] for k in trimmed_keys if isinstance(cache.get(k), dict)}
+        encoded = json.dumps(trimmed, ensure_ascii=False)
+        if len(encoded.encode("utf-8")) <= 524288:
+            tmp = FEED_CACHE_PATH.with_suffix(".tmp.json")
+            tmp.write_text(encoded + "\n", encoding="utf-8")
+            tmp.replace(FEED_CACHE_PATH)
+    except Exception:
+        pass
+
+
+def http_get_cached_bytes(
+    url: str,
+    timeout: float = FEED_DEADLINE_SECONDS,
+    headers: dict[str, str] | None = None,
+    browser_ua: bool = False,
+    *,
+    max_bytes: int = MAX_FEED_BYTES,
+    deadline: float | None = None,
+) -> bytes:
+    """Fetches a JSON/RSS feed with ETag / If-Modified-Since conditional caching."""
+    cache = _load_feed_cache()
+    entry = cache.get(url) if isinstance(cache.get(url), dict) else None
+    req_headers = dict(headers or {})
+    if entry and isinstance(entry.get("body"), str) and len(entry["body"]) <= 262144:
+        if entry.get("etag"):
+            req_headers["If-None-Match"] = str(entry["etag"])
+        if entry.get("last_modified"):
+            req_headers["If-Modified-Since"] = str(entry["last_modified"])
+
+    if not _is_safe_http_url(url):
+        raise ValueError(f"Unsupported URL scheme: {url}")
+
+    now = time.monotonic()
+    effective_deadline = min(now + timeout, deadline) if deadline is not None else (now + timeout)
+    remaining = effective_deadline - now
+    if remaining <= 0:
+        raise TimeoutError(f"Transfer deadline expired before requesting {url}")
+
+    merged_headers = {"User-Agent": BROWSER_UA if browser_ua else USER_AGENT, **req_headers}
+    req = urllib.request.Request(url, headers=merged_headers)
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    try:
+        with opener.open(req, timeout=max(1.0, min(timeout, remaining))) as resp:
+            cl = resp.headers.get("Content-Length")
+            if cl:
+                try:
+                    if int(cl) > max_bytes:
+                        raise ValueError(f"Remote response Content-Length {int(cl)} exceeds {max_bytes} bytes")
+                except ValueError as exc:
+                    if "exceeds" in str(exc):
+                        raise
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                rem = effective_deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"Transfer exceeded wall-clock deadline for {url}")
+                raw_sock = getattr(getattr(resp, "fp", None), "raw", None)
+                sock = getattr(raw_sock, "_sock", None)
+                if sock is not None:
+                    try:
+                        sock.settimeout(max(0.5, min(timeout, rem)))
+                    except OSError:
+                        pass
+                read_fn = getattr(resp, "read1", None) or resp.read
+                chunk = read_fn(HTTP_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Remote response exceeded {max_bytes} byte limit for {url}")
+                chunks.append(chunk)
+            body_bytes = b"".join(chunks)
+            etag = resp.headers.get("ETag") or ""
+            last_mod = resp.headers.get("Last-Modified") or ""
+            if (etag or last_mod) and len(body_bytes) <= 262144:
+                fresh_cache = _load_feed_cache()
+                fresh_cache[url] = {
+                    "etag": etag,
+                    "last_modified": last_mod,
+                    "body": body_bytes.decode("utf-8", errors="replace"),
+                    "ts": time.time(),
+                }
+                _save_feed_cache(fresh_cache)
+            return body_bytes
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304 and entry and isinstance(entry.get("body"), str):
+            return entry["body"].encode("utf-8")
+        raise
+
+
 def http_get_json(
     url: str,
     timeout: float = FEED_DEADLINE_SECONDS,
@@ -308,7 +425,14 @@ def http_get_json(
     max_bytes: int = MAX_FEED_BYTES,
     deadline: float | None = None,
 ) -> object:
-    raw = http_get(url, timeout=timeout, browser_ua=browser_ua, max_bytes=max_bytes, deadline=deadline)
+    raw = http_get_cached_bytes(
+        url,
+        timeout=timeout,
+        headers={"Accept": "application/json"},
+        browser_ua=browser_ua,
+        max_bytes=max_bytes,
+        deadline=deadline,
+    )
     return json.loads(raw.decode("utf-8", errors="replace"))
 
 
@@ -532,7 +656,7 @@ def fetch_nasa_apod(cfg: dict, today: dt.date) -> list[CandidateImage]:
         except Exception:
             pass
     try:
-        rss_bytes = http_get("https://science.nasa.gov/feed/apod-basic/")
+        rss_bytes = http_get_cached_bytes("https://science.nasa.gov/feed/apod-basic/")
         rss_cands = _extract_rss_candidates(rss_bytes, "nasa_apod", max_items=5)
         if rss_cands:
             return rss_cands
@@ -559,7 +683,7 @@ def fetch_nasa_iotd(cfg: dict, today: dt.date) -> list[CandidateImage]:
         "https://www.nasa.gov/rss/dyn/lg_image_of_the_day.rss",
     ):
         try:
-            cands = _extract_rss_candidates(http_get(feed_url), "nasa_iotd", max_items=6)
+            cands = _extract_rss_candidates(http_get_cached_bytes(feed_url), "nasa_iotd", max_items=6)
             if cands:
                 return cands
         except Exception:
@@ -569,7 +693,7 @@ def fetch_nasa_iotd(cfg: dict, today: dt.date) -> list[CandidateImage]:
 
 def fetch_nasa_earth(cfg: dict, today: dt.date) -> list[CandidateImage]:
     return _extract_rss_candidates(
-        http_get("https://science.nasa.gov/feed/?science_org=19791%2C22453"),
+        http_get_cached_bytes("https://science.nasa.gov/feed/?science_org=19791%2C22453"),
         "nasa_earth",
         max_items=6,
     )
@@ -662,7 +786,7 @@ def fetch_eso_webb(cfg: dict, today: dt.date) -> list[CandidateImage]:
     out: list[CandidateImage] = []
     for feed_url in ("https://esawebb.org/news/feed/", "https://www.eso.org/public/news/feed/"):
         try:
-            cands = _extract_rss_candidates(http_get(feed_url), "eso_webb", max_items=5)
+            cands = _extract_rss_candidates(http_get_cached_bytes(feed_url), "eso_webb", max_items=5)
             for cand in cands:
                 upgraded: list[str] = []
                 for u in cand.urls:
@@ -715,6 +839,67 @@ def fetch_artic(cfg: dict, today: dt.date) -> list[CandidateImage]:
                 ],
                 credit=f"{artist} ({date_disp})" if date_disp else artist,
                 page_url=f"https://www.artic.edu/artworks/{art_id}" if art_id else "https://www.artic.edu",
+            )
+        )
+    return out
+
+
+def fetch_cma(cfg: dict, today: dt.date) -> list[CandidateImage]:
+    """Fetches daily CC0 4K landscape paintings from the Cleveland Museum of Art Open Access API."""
+    params = urllib.parse.urlencode(
+        {
+            "has_image": "1",
+            "cc0": "1",
+            "type": "Painting",
+            "q": "landscape",
+            "limit": "40",
+        }
+    )
+    payload = http_get_json(f"https://openaccess-api.clevelandart.org/api/artworks/?{params}")
+    if not isinstance(payload, dict):
+        return []
+    artworks: list[dict] = []
+    for rec in payload.get("data", []):
+        if not isinstance(rec, dict):
+            continue
+        imgs = rec.get("images") or {}
+        pr = imgs.get("print") or {}
+        web = imgs.get("web") or {}
+        w = int(pr.get("width") or web.get("width") or 0)
+        h = int(pr.get("height") or web.get("height") or 0)
+        if w >= 1920 and h >= 1080 and w > int(h * 1.15) and (pr.get("url") or web.get("url")):
+            artworks.append(rec)
+    if not artworks:
+        return []
+    start_idx = (today.timetuple().tm_yday + 7) % len(artworks)
+    ordered = artworks[start_idx:] + artworks[:start_idx]
+    out: list[CandidateImage] = []
+    for rec in ordered[:5]:
+        imgs = rec.get("images") or {}
+        urls = [
+            str((imgs.get("print") or {}).get("url") or ""),
+            str((imgs.get("web") or {}).get("url") or ""),
+        ]
+        urls = [u for u in urls if _is_safe_http_url(u)]
+        if not urls:
+            continue
+        creators = rec.get("creators") or []
+        artist = ""
+        if creators and isinstance(creators[0], dict):
+            artist = str(creators[0].get("description") or "")
+        artist = artist or "Cleveland Museum of Art (CC0)"
+        date_disp = str(rec.get("creation_date") or "")
+        credit = f"{artist} ({date_disp})" if (date_disp and date_disp not in artist) else artist
+        summary = str(rec.get("wall_description") or rec.get("tombstone") or "")
+        page_url = str(rec.get("url") or "https://www.clevelandart.org/art/collection")
+        out.append(
+            CandidateImage(
+                source="cma",
+                title=str(rec.get("title") or "Cleveland Museum Landscape"),
+                urls=urls,
+                credit=credit,
+                page_url=page_url if _is_safe_http_url(page_url) else "https://www.clevelandart.org",
+                summary=summary,
             )
         )
     return out
@@ -799,6 +984,7 @@ PROVIDERS = {
     "wikimedia": fetch_wikimedia,
     "eso_webb": fetch_eso_webb,
     "artic": fetch_artic,
+    "cma": fetch_cma,
     "spotlight": fetch_spotlight,
     "wallhaven": fetch_wallhaven,
 }
@@ -1044,13 +1230,30 @@ def save_manifest(manifest: dict[str, dict]) -> None:
 
 
 def resolve_wallpaper_meta(bg_path: Path | None, manifest: dict[str, dict] | None = None) -> dict:
-    if not bg_path:
+    if bg_path is None:
         return {}
     m = manifest if manifest is not None else load_manifest()
-    if bg_path.name in m:
-        return m[bg_path.name]
-    if bg_path.name in STARTER_META:
-        return dict(STARTER_META[bg_path.name], filename=bg_path.name, path=str(bg_path))
+    name = bg_path.name
+    if name in m:
+        return m[name]
+    sidecar = bg_path.with_suffix(bg_path.suffix + ".json")
+    if sidecar.is_file():
+        try:
+            s_meta = json.loads(_read_bounded_local_text(sidecar, max_bytes=MAX_LOCAL_FILE_BYTES))
+            if isinstance(s_meta, dict):
+                return s_meta
+        except Exception:
+            pass
+    fav_sidecar = FAVORITES_DIR / f"{name}.json"
+    if fav_sidecar.is_file():
+        try:
+            s_meta = json.loads(_read_bounded_local_text(fav_sidecar, max_bytes=MAX_LOCAL_FILE_BYTES))
+            if isinstance(s_meta, dict):
+                return s_meta
+        except Exception:
+            pass
+    if name in STARTER_META:
+        return {"filename": name, "path": str(bg_path), **STARTER_META[name]}
     stem = re.sub(r"^\d+-", "", bg_path.stem).replace("-", " ").replace("_", " ").strip()
     return {
         "filename": bg_path.name,
@@ -1460,12 +1663,56 @@ def cmd_set(args: argparse.Namespace, cfg: dict) -> int:
     return 0
 
 
+def list_favorite_wallpapers() -> list[Path]:
+    if not FAVORITES_DIR.is_dir():
+        return []
+    exts = {".webp", ".jpg", ".jpeg", ".png"}
+    items: list[tuple[float, Path]] = []
+    for p in FAVORITES_DIR.iterdir():
+        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in exts:
+            try:
+                st = p.stat()
+                if 0 < st.st_size <= MAX_IMAGE_BYTES:
+                    items.append((st.st_mtime, p))
+            except OSError:
+                continue
+    items.sort(key=lambda pair: pair[0], reverse=True)
+    return [p for _, p in items]
+
+
 def cmd_favorite(args: argparse.Namespace, cfg: dict) -> int:
-    """Saves a permanent copy of the active Picture of the Day + metadata to ~/Pictures/Ephemeris/."""
+    """Saves or removes a permanent copy of the active Picture of the Day in ~/Pictures/Ephemeris/."""
+    target_name = str(getattr(args, "remove_name", "") or "").strip()
+    if target_name:
+        if Path(target_name).name != target_name or target_name in {".", ".."}:
+            print("Invalid favorite filename.", file=sys.stderr)
+            return 1
+        dest_img = FAVORITES_DIR / target_name
+        sidecar = dest_img.with_suffix(dest_img.suffix + ".json")
+        if dest_img.is_file():
+            dest_img.unlink(missing_ok=True)
+            sidecar.unlink(missing_ok=True)
+            print(f"Removed favorite: {target_name}")
+            return 0
+        print(f"Favorite not found: {target_name}", file=sys.stderr)
+        return 1
+
     cur = get_current_background_path()
     if not cur or not cur.is_file():
         print("No active wallpaper image found to favorite.", file=sys.stderr)
         return 1
+    dest_img = FAVORITES_DIR / cur.name
+    sidecar = dest_img.with_suffix(dest_img.suffix + ".json")
+
+    # Toggle off when --toggle is passed and image is already saved (unless currently running straight from FAVORITES_DIR)
+    if getattr(args, "toggle", False) and dest_img.is_file() and cur.resolve() != dest_img.resolve():
+        dest_img.unlink(missing_ok=True)
+        sidecar.unlink(missing_ok=True)
+        if bool(cfg.get("notify", True)):
+            send_notification("Removed from Ephemeris Favorites", cur.name)
+        print(f"Removed {dest_img}")
+        return 0
+
     try:
         st = cur.stat()
     except OSError:
@@ -1475,10 +1722,11 @@ def cmd_favorite(args: argparse.Namespace, cfg: dict) -> int:
         print(f"Active wallpaper exceeds {MAX_IMAGE_BYTES} byte limit.", file=sys.stderr)
         return 1
     FAVORITES_DIR.mkdir(parents=True, exist_ok=True)
-    dest_img = FAVORITES_DIR / cur.name
-    shutil.copy2(cur, dest_img)
-    meta = resolve_wallpaper_meta(cur)
-    sidecar = dest_img.with_suffix(dest_img.suffix + ".json")
+    if cur.resolve() != dest_img.resolve():
+        shutil.copy2(cur, dest_img)
+    meta = dict(resolve_wallpaper_meta(cur))
+    meta["filename"] = dest_img.name
+    meta["path"] = str(dest_img)
     sidecar.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if bool(cfg.get("notify", True)):
         send_notification(
@@ -1487,6 +1735,55 @@ def cmd_favorite(args: argparse.Namespace, cfg: dict) -> int:
             dest_img,
         )
     print(dest_img)
+    return 0
+
+
+def cmd_apply_favorite(args: argparse.Namespace, cfg: dict) -> int:
+    """Activates a saved wallpaper directly from ~/Pictures/Ephemeris/."""
+    raw_arg = str(args.filename or "").strip()
+    if not raw_arg or Path(raw_arg).name != raw_arg or raw_arg in {".", ".."}:
+        print("Invalid favorite filename.", file=sys.stderr)
+        return 1
+    chosen: Path | None = None
+    for f_path in list_favorite_wallpapers():
+        if f_path.name == raw_arg:
+            chosen = f_path
+            break
+    if not chosen or not chosen.is_file():
+        print(f"Favorite wallpaper not found: {raw_arg}", file=sys.stderr)
+        return 1
+    if not set_omarchy_background(chosen):
+        print("Unable to switch Omarchy wallpaper.", file=sys.stderr)
+        return 1
+    if bool(args.adapt or cfg.get("adapt_colors", False)):
+        adapt_palette_from_wallpaper(chosen, cfg)
+    manifest = load_manifest()
+    meta = write_current_state(cfg, manifest)
+    if bool(cfg.get("notify", True)):
+        send_notification(
+            f"Favorite • {meta.get('source_label') or 'Ephemeris'}",
+            f"{meta.get('title', chosen.name)}\n{meta.get('credit', '')}".strip(),
+            chosen,
+        )
+    return 0
+
+
+def cmd_favorites(args: argparse.Namespace, cfg: dict) -> int:
+    """Lists archived favorite Pictures of the Day in ~/Pictures/Ephemeris/."""
+    favs = list_favorite_wallpapers()
+    if getattr(args, "json", False):
+        out = [resolve_wallpaper_meta(p) for p in favs[:50]]
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+    if not favs:
+        print(f"No saved favorites in {FAVORITES_DIR} yet. Run `ephemeris favorite` to archive the active photo.")
+        return 0
+    for idx, p in enumerate(favs, start=1):
+        m = resolve_wallpaper_meta(p)
+        src = m.get("source_short") or m.get("source") or "POTD"
+        dt_s = m.get("date") or ""
+        title = m.get("title") or p.stem
+        print(f"  [{idx:>2}] {p.name:<36} {src:<14} {dt_s:<11} {title}")
     return 0
 
 
@@ -1531,7 +1828,7 @@ def cmd_bar_json(args: argparse.Namespace, cfg: dict) -> int:
     if summary:
         snip = summary[:180].rstrip() + ("…" if len(summary) > 180 else "")
         tt_lines.append(f"\n{snip}")
-    tt_lines.append("\nLeft: Open story • Middle/Scroll: Next/Prev • Right: Menu / Info")
+    tt_lines.append("\nLeft: Observatory & Favorites panel • Middle/Scroll: Next/Prev • Right: Menu")
 
     walls = list_theme_wallpapers(cfg)
     cur_name = cur.name if cur else ""
@@ -1545,6 +1842,21 @@ def cmd_bar_json(args: argparse.Namespace, cfg: dict) -> int:
                 "source": _clean_text(str(w_meta.get("source_short") or "Wallpaper")) or "Wallpaper",
                 "title": _clean_text(str(w_meta.get("title") or w_path.stem)) or w_path.stem,
                 "active": bool(cur and (w_path.name == cur_name or w_path == cur)),
+            }
+        )
+
+    fav_walls = list_favorite_wallpapers()
+    favorites_list: list[dict] = []
+    for f_path in fav_walls[:16]:
+        f_meta = resolve_wallpaper_meta(f_path, manifest)
+        favorites_list.append(
+            {
+                "filename": f_path.name,
+                "path": str(f_path),
+                "source": _clean_text(str(f_meta.get("source_short") or "Favorite")) or "Favorite",
+                "title": _clean_text(str(f_meta.get("title") or f_path.stem)) or f_path.stem,
+                "date": _clean_text(str(f_meta.get("date") or "")),
+                "active": bool(cur and (f_path.name == cur_name or f_path.resolve() == cur.resolve())),
             }
         )
 
@@ -1565,6 +1877,7 @@ def cmd_bar_json(args: argparse.Namespace, cfg: dict) -> int:
         "image_path": str(cur) if (cur and cur.is_file()) else "",
         "is_favorited": fav_exists,
         "lineup": lineup,
+        "favorites": favorites_list,
         "page_url": str(meta.get("page_url") or "") if _is_safe_http_url(str(meta.get("page_url") or "")) else "",
         "needs_sync": not has_today,
     }
@@ -1773,7 +2086,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("filename", help="Wallpaper basename (e.g. 2-nasa-apod-2026-12-30.webp)")
     p_set.add_argument("--adapt", action="store_true")
 
-    sub.add_parser("favorite", help="Save active Picture of the Day to ~/Pictures/Ephemeris")
+    p_fav = sub.add_parser("favorite", help="Save or toggle active Picture of the Day in ~/Pictures/Ephemeris")
+    p_fav.add_argument("--toggle", action="store_true", help="Remove from favorites if already saved")
+    p_fav.add_argument("--remove", dest="remove_name", default=None, help="Delete a specific saved favorite basename")
+
+    p_ap_fav = sub.add_parser("apply-favorite", help="Activate a saved wallpaper from ~/Pictures/Ephemeris")
+    p_ap_fav.add_argument("filename", help="Saved favorite basename")
+    p_ap_fav.add_argument("--adapt", action="store_true")
+
+    p_favs = sub.add_parser("favorites", help="List saved favorite wallpapers in ~/Pictures/Ephemeris")
+    p_favs.add_argument("--json", action="store_true")
 
     p_bar = sub.add_parser("bar-json", help="Emit JSON status for Quickshell bar widget / Waybar")
     p_bar.add_argument("--max-length", type=int, default=34)
@@ -1811,6 +2133,8 @@ def main(argv: list[str] | None = None) -> int:
         "prev": cmd_prev,
         "set": cmd_set,
         "favorite": cmd_favorite,
+        "apply-favorite": cmd_apply_favorite,
+        "favorites": cmd_favorites,
         "bar-json": cmd_bar_json,
         "info": cmd_info,
         "menu-or-info": cmd_menu_or_info,

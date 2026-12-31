@@ -42,8 +42,9 @@ Ordered so **Bing Picture of the Day** always leads `#1` when cycling via `Super
 5. `wikimedia` — **Wikimedia Commons Picture of the Day** (4K rasterized even for TIFF/SVG originals)
 6. `eso_webb` — **ESA/Webb & ESO Southern Observatory** deep-space releases
 7. `artic` — **Art Institute of Chicago** Open Access daily landscape masterwork
-8. `spotlight` — **Windows Spotlight 4K** daily landscape photography
-9. `wallhaven` *(optional)* — **Wallhaven Top-of-the-Day** (`16:9`/`16:10` 1440p+ SFW)
+8. `cma` — **Cleveland Museum of Art** Open Access CC0 4K landscape paintings
+9. `spotlight` — **Windows Spotlight 4K** daily landscape photography
+10. `wallhaven` *(optional)* — **Wallhaven Top-of-the-Day** (`16:9`/`16:10` 1440p+ SFW)
 
 Oversized 8K–14K telescope and museum scans are normalized to `<= 5120px` single-frame `.webp` in `~/.config/omarchy/backgrounds/ephemeris/` to stay safely below Qt6's 6K WebP decode ceiling.
 
@@ -52,7 +53,7 @@ Oversized 8K–14K telescope and museum scans are normalized to `<= 5120px` sing
 - **Horizontal & Vertical Bars**: Displays `󰋩  <Source>: <Photo Title>` on horizontal bars and compact `󰋩` on vertical bars, adapting cleanly to transparent Omarchy 4.6 bars via `WidgetButton`.
 - **Interactions**:
   - **Hover**: Full photo title, source, date, resolution, credit, and story excerpt.
-  - **Left-click**: Opens the **Observatory Popout Panel** (`Panel.qml`) with a 16:9 live local thumbnail, full title/credit/story summary, clickable source pills to jump straight to any of today's synced feeds (`ephemeris set <filename>`), **Favorite** (`~/Pictures/Ephemeris/` via `ephemeris favorite`), **Story**, **Sync**, and **Tint** buttons.
+  - **Left-click**: Opens the **Observatory & Favorites Popout Panel** (`Panel.qml`) with a 16:9 live local thumbnail, **Today / Favorites** tab switcher (one-click re-activation of any keeper saved in `~/Pictures/Ephemeris/`), keyboard hotkeys (`←`/`→`, `1`–`9`, `F`, `O`, `S`, `T`, `R`), and **Favorite**, **Story**, **Sync**, **Tint**, and **Reset Tint** controls.
   - **Middle-click or Scroll wheel**: Cycles next/previous Picture of the Day with desktop notifications.
   - **Right-click**: Toggles the native Omarchy `Style > Ephemeris` menu (or triggers an info notification).
 - **Move bar section**:

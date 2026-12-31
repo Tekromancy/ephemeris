@@ -21,6 +21,8 @@ BarWidget {
         ? 34 : Math.max(8, Number(root.settings.maxLength))
     readonly property int autoSyncHours: (!root.settings || root.settings.autoSyncHours === undefined)
         ? 6 : Math.max(0, Number(root.settings.autoSyncHours))
+    readonly property bool adaptOnSwitch: (!root.settings || root.settings.adaptOnSwitch === undefined)
+        ? false : Boolean(root.settings.adaptOnSwitch)
 
     readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
     readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
@@ -84,9 +86,33 @@ BarWidget {
         actionProc.running = true
     }
 
+    function stepWallpaper(direction) {
+        if (actionProc.running) return
+        var cmd = ["python3", root.cliPath, direction === "prev" ? "prev" : "next"]
+        if (root.adaptOnSwitch) cmd.push("--adapt")
+        actionProc.command = cmd
+        actionProc.running = true
+    }
+
+    function toggleFavorite() {
+        if (actionProc.running) return
+        actionProc.command = ["python3", root.cliPath, "favorite", "--toggle"]
+        actionProc.running = true
+    }
+
     function selectWallpaper(filename) {
         if (actionProc.running || !filename) return
-        actionProc.command = ["python3", root.cliPath, "set", String(filename)]
+        var cmd = ["python3", root.cliPath, "set", String(filename)]
+        if (root.adaptOnSwitch) cmd.push("--adapt")
+        actionProc.command = cmd
+        actionProc.running = true
+    }
+
+    function selectFavorite(filename) {
+        if (actionProc.running || !filename) return
+        var cmd = ["python3", root.cliPath, "apply-favorite", String(filename)]
+        if (root.adaptOnSwitch) cmd.push("--adapt")
+        actionProc.command = cmd
         actionProc.running = true
     }
 
@@ -214,7 +240,7 @@ BarWidget {
             if (mouseButton === Qt.LeftButton) {
                 root.toggle()
             } else if (mouseButton === Qt.MiddleButton) {
-                root.runAction("next")
+                root.stepWallpaper("next")
             } else if (mouseButton === Qt.RightButton) {
                 root.runAction("menu-or-info")
             }
@@ -228,9 +254,9 @@ BarWidget {
             if (now - root.lastWheelMs < 350) return
             root.lastWheelMs = now
             if (event.angleDelta.y > 0) {
-                root.runAction("prev")
+                root.stepWallpaper("prev")
             } else if (event.angleDelta.y < 0) {
-                root.runAction("next")
+                root.stepWallpaper("next")
             }
         }
     }

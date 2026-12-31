@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "com.tekromancy.ephemeris",
   "name": "Ephemeris",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Tekromancy",
   "license": "MIT",
-  "description": "Multi-source Picture of the Day wallpaper sync, interactive preview popout panel, and active photo bar widget for Omarchy.",
+  "description": "Multi-source Picture of the Day wallpaper sync, interactive Observatory & Favorites popout panel, and active photo bar widget for Omarchy.",
   "kinds": [
     "bar-widget"
   ],
@@ -21,7 +21,8 @@
       "showSource": true,
       "showTitle": true,
       "maxLength": 34,
-      "autoSyncHours": 6
+      "autoSyncHours": 6,
+      "adaptOnSwitch": false
     },
     "schema": [
       {
@@ -43,6 +44,11 @@
         "key": "autoSyncHours",
         "type": "number",
         "label": "Background feed sync interval in hours (0 disables)"
+      },
+      {
+        "key": "adaptOnSwitch",
+        "type": "boolean",
+        "label": "Auto-adapt theme palette via Aether when switching wallpapers"
       }
     ]
   }

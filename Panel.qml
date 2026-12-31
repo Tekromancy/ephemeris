@@ -9,6 +9,7 @@ Panel {
     manageIpc: false
     property var anchorItem: null
     property var hostWidget: null
+    property string viewMode: "today" // "today" | "favorites"
 
     readonly property var statusData: (root.hostWidget && root.hostWidget.statusData)
         ? root.hostWidget.statusData
@@ -24,6 +25,7 @@ Panel {
     readonly property bool isFavorited: Boolean(statusData.is_favorited)
     readonly property bool isSyncing: Boolean(root.hostWidget && root.hostWidget.syncRunning)
     readonly property var lineupModel: Array.isArray(statusData.lineup) ? statusData.lineup : []
+    readonly property var favoritesModel: Array.isArray(statusData.favorites) ? statusData.favorites : []
 
     function open() {
         if (root.hostWidget)
@@ -55,7 +57,7 @@ Panel {
         bar: root.bar
         open: root.opened
         focusTarget: keyCatcher
-        contentWidth: panel.fittedContentWidth(Commons.Style.space(356))
+        contentWidth: panel.fittedContentWidth(Commons.Style.space(368))
         contentHeight: panel.fittedContentHeight(content.implicitHeight)
 
         PanelKeyCatcher {
@@ -64,6 +66,41 @@ Panel {
             onCloseRequested: root.close()
             onTabRequested: function(direction) {
                 root.switchPanel(direction);
+            }
+            Keys.onPressed: function(event) {
+                if (!root.hostWidget) return;
+                if (event.key === Qt.Key_Left || event.key === Qt.Key_H) {
+                    root.hostWidget.stepWallpaper("prev");
+                    event.accepted = true;
+                } else if (event.key === Qt.Key_Right || event.key === Qt.Key_L) {
+                    root.hostWidget.stepWallpaper("next");
+                    event.accepted = true;
+                } else if (event.key === Qt.Key_F) {
+                    root.hostWidget.toggleFavorite();
+                    event.accepted = true;
+                } else if (event.key === Qt.Key_O && root.photoUrl.length > 0) {
+                    root.hostWidget.runAction("open");
+                    event.accepted = true;
+                } else if (event.key === Qt.Key_S && !root.isSyncing) {
+                    root.hostWidget.triggerForceSync();
+                    event.accepted = true;
+                } else if (event.key === Qt.Key_T && root.photoPath.length > 0) {
+                    root.hostWidget.runAction("adapt");
+                    event.accepted = true;
+                } else if (event.key === Qt.Key_R) {
+                    root.hostWidget.runAction("reset-colors");
+                    event.accepted = true;
+                } else if (event.key >= Qt.Key_1 && event.key <= Qt.Key_9) {
+                    var slotIdx = event.key - Qt.Key_1;
+                    var list = (root.viewMode === "favorites") ? root.favoritesModel : root.lineupModel;
+                    if (slotIdx >= 0 && slotIdx < list.length && list[slotIdx] && list[slotIdx].filename) {
+                        if (root.viewMode === "favorites")
+                            root.hostWidget.selectFavorite(String(list[slotIdx].filename));
+                        else
+                            root.hostWidget.selectWallpaper(String(list[slotIdx].filename));
+                        event.accepted = true;
+                    }
+                }
             }
 
             Column {
@@ -78,7 +115,7 @@ Panel {
 
                     Rectangle {
                         height: Commons.Style.space(22)
-                        width: Math.min(parent.width * 0.62, sourceBadgeText.implicitWidth + Commons.Style.space(16))
+                        width: Math.min(parent.width * 0.58, sourceBadgeText.implicitWidth + Commons.Style.space(16))
                         radius: height / 2
                         color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
                         border.width: 1
@@ -110,7 +147,7 @@ Panel {
                     }
                 }
 
-                // Local active wallpaper preview card (strictly local file:// only, bounded sourceSize)
+                // Local active wallpaper preview card (strictly local file:// only, bounded 640x360 decode)
                 Rectangle {
                     visible: root.photoPath.length > 0
                     width: parent.width
@@ -169,7 +206,7 @@ Panel {
                     text: root.photoSummary
                     textFormat: Text.PlainText
                     wrapMode: Text.WordWrap
-                    maximumLineCount: 4
+                    maximumLineCount: 3
                     elide: Text.ElideRight
                     color: root.barForeground
                     opacity: 0.60
@@ -177,14 +214,74 @@ Panel {
                     font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
                 }
 
-                // Today's Lineup Quick-Jump Pills (Bing, NASA APOD, NASA IOTD, Wikimedia, ESA/Webb, ArtIC...)
-                Flow {
-                    visible: root.lineupModel.length > 1
+                // Mode Switcher Tabs: Today's Lineup vs Archived Favorites Vault
+                Row {
+                    visible: root.lineupModel.length > 1 || root.favoritesModel.length > 0
                     width: parent.width
                     spacing: Commons.Style.space(6)
 
                     Repeater {
-                        model: root.lineupModel
+                        model: [
+                            { key: "today", label: "Today (" + root.lineupModel.length + ")" },
+                            { key: "favorites", label: "󰋑 Favorites (" + root.favoritesModel.length + ")" }
+                        ]
+
+                        Rectangle {
+                            readonly property bool selected: root.viewMode === modelData.key
+                            height: Commons.Style.space(22)
+                            width: tabText.implicitWidth + Commons.Style.space(16)
+                            radius: Commons.Style.space(6)
+                            color: selected
+                                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.20)
+                                : Qt.rgba(root.barForeground.r, root.barForeground.g, root.barForeground.b, 0.06)
+                            border.width: 1
+                            border.color: selected
+                                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.45)
+                                : "transparent"
+
+                            Text {
+                                id: tabText
+                                anchors.centerIn: parent
+                                text: modelData.label
+                                textFormat: Text.PlainText
+                                color: parent.selected ? Commons.Color.accent : root.barForeground
+                                opacity: parent.selected ? 1.0 : 0.72
+                                font.bold: parent.selected
+                                font.pixelSize: Commons.Style.font.caption
+                                font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.viewMode = modelData.key
+                            }
+                        }
+                    }
+                }
+
+                // Empty Favorites Hint
+                Text {
+                    visible: root.viewMode === "favorites" && root.favoritesModel.length === 0
+                    width: parent.width
+                    text: "No favorites archived yet — click Favorite (or press F) to save keepers to ~/Pictures/Ephemeris/."
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WordWrap
+                    color: root.barForeground
+                    opacity: 0.58
+                    font.pixelSize: Commons.Style.font.caption
+                    font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                }
+
+                // Quick-Jump Pills (Today's Lineup OR Saved Favorites Vault)
+                Flow {
+                    readonly property var activeList: root.viewMode === "favorites" ? root.favoritesModel : root.lineupModel
+                    visible: activeList.length > 0
+                    width: parent.width
+                    spacing: Commons.Style.space(6)
+
+                    Repeater {
+                        model: parent.activeList
 
                         Rectangle {
                             id: chipRect
@@ -201,7 +298,11 @@ Panel {
                             Text {
                                 id: chipLabel
                                 anchors.centerIn: parent
-                                text: String((index + 1) + " · " + (modelData.source || "Photo"))
+                                width: Math.min(content.width - Commons.Style.space(16), implicitWidth)
+                                elide: Text.ElideRight
+                                text: root.viewMode === "favorites"
+                                    ? String((modelData.source || "Fav") + ": " + (modelData.title || "Photo"))
+                                    : String((index + 1) + " · " + (modelData.source || "Photo"))
                                 textFormat: Text.PlainText
                                 color: chipRect.isCurrent ? Commons.Color.background : root.barForeground
                                 font.bold: chipRect.isCurrent
@@ -216,7 +317,10 @@ Panel {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     if (root.hostWidget && modelData && modelData.filename) {
-                                        root.hostWidget.selectWallpaper(String(modelData.filename));
+                                        if (root.viewMode === "favorites")
+                                            root.hostWidget.selectFavorite(String(modelData.filename));
+                                        else
+                                            root.hostWidget.selectWallpaper(String(modelData.filename));
                                     }
                                 }
                             }
@@ -224,7 +328,7 @@ Panel {
                     }
                 }
 
-                // Primary Controls Row: Prev | Next | Favorite | Story | Sync | Tint
+                // Primary Controls Grid: Prev | Next | Favorite | Story | Sync | Tint
                 Grid {
                     width: parent.width
                     columns: 3
@@ -234,9 +338,9 @@ Panel {
 
                     Repeater {
                         model: [
-                            { icon: "󰒮", label: "Prev", cmd: "prev", enabled: true },
-                            { icon: "󰒭", label: "Next", cmd: "next", enabled: true },
-                            { icon: root.isFavorited ? "󰋑" : "󰋕", label: root.isFavorited ? "Saved" : "Favorite", cmd: "favorite", enabled: root.photoPath.length > 0 },
+                            { icon: "󰒮", label: "Prev", cmd: "prev-step", enabled: true },
+                            { icon: "󰒭", label: "Next", cmd: "next-step", enabled: true },
+                            { icon: root.isFavorited ? "󰋑" : "󰋕", label: root.isFavorited ? "Saved" : "Favorite", cmd: "fav-toggle", enabled: root.photoPath.length > 0 },
                             { icon: "󰖟", label: "Story", cmd: "open", enabled: root.photoUrl.length > 0 },
                             { icon: "󰑐", label: root.isSyncing ? "Syncing…" : "Sync", cmd: "sync-force", enabled: !root.isSyncing },
                             { icon: "󰏘", label: "Tint", cmd: "adapt", enabled: root.photoPath.length > 0 }
@@ -274,10 +378,66 @@ Panel {
                                     if (!root.hostWidget) return;
                                     if (modelData.cmd === "sync-force") {
                                         root.hostWidget.triggerForceSync();
+                                    } else if (modelData.cmd === "fav-toggle") {
+                                        root.hostWidget.toggleFavorite();
+                                    } else if (modelData.cmd === "prev-step") {
+                                        root.hostWidget.stepWallpaper("prev");
+                                    } else if (modelData.cmd === "next-step") {
+                                        root.hostWidget.stepWallpaper("next");
                                     } else {
                                         root.hostWidget.runAction(modelData.cmd);
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // Subtle keyboard shortcut hint bar + Reset Palette action
+                Row {
+                    width: parent.width
+                    spacing: Commons.Style.space(6)
+
+                    Text {
+                        width: parent.width - resetBtn.width - Commons.Style.space(6)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Keys: ←/→ cycle · 1–9 slot · F fav · O story · S sync · T tint"
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        color: root.barForeground
+                        opacity: 0.46
+                        font.pixelSize: Commons.Style.font.caption
+                        font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                    }
+
+                    Rectangle {
+                        id: resetBtn
+                        height: Commons.Style.space(20)
+                        width: resetLabel.implicitWidth + Commons.Style.space(12)
+                        radius: Commons.Style.space(5)
+                        color: resetMouse.containsMouse
+                            ? Qt.rgba(root.barForeground.r, root.barForeground.g, root.barForeground.b, 0.16)
+                            : "transparent"
+
+                        Text {
+                            id: resetLabel
+                            anchors.centerIn: parent
+                            text: "󰁯 Reset Tint"
+                            textFormat: Text.PlainText
+                            color: root.barForeground
+                            opacity: resetMouse.containsMouse ? 0.90 : 0.56
+                            font.pixelSize: Commons.Style.font.caption
+                            font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                        }
+
+                        MouseArea {
+                            id: resetMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (root.hostWidget)
+                                    root.hostWidget.runAction("reset-colors");
                             }
                         }
                     }
