@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.parse
@@ -30,7 +31,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 USER_AGENT = (
-    "omarchy-ephemeris/1.0.1 (+https://themes.omarchy.org; Linux Hyprland POTD; Python-urllib)"
+    "omarchy-ephemeris/1.0.2 (+https://themes.omarchy.org; Linux Hyprland POTD; Python-urllib)"
 )
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -45,6 +46,17 @@ STATE_DIR = XDG_STATE / "omarchy" / "ephemeris"
 MANIFEST_PATH = STATE_DIR / "manifest.json"
 CURRENT_JSON_PATH = STATE_DIR / "current.json"
 LOCK_PATH = STATE_DIR / "sync.lock"
+
+MAX_FEED_BYTES = 2 * 1024 * 1024             # 2 MiB hard ceiling for JSON/RSS/XML feed payloads
+MAX_IMAGE_BYTES = 40 * 1024 * 1024           # 40 MiB hard ceiling for single UHD image downloads
+MAX_SYNC_DOWNLOAD_BYTES = 160 * 1024 * 1024  # 160 MiB aggregate download ceiling per sync run
+MAX_LOCAL_FILE_BYTES = 1 * 1024 * 1024       # 1 MiB ceiling for local state/config JSON/TOML files
+MAX_IMAGE_PIXELS = 75_000_000                # 75 MP decompression ceiling (~12000x6250)
+HTTP_CHUNK_BYTES = 65536                     # 64 KiB non-blocking read1() chunk size
+MAX_REDIRECTS = 5                            # Maximum validated HTTP(S) redirect hops
+FEED_DEADLINE_SECONDS = 15.0                 # Total wall-clock budget per metadata feed request
+IMAGE_DEADLINE_SECONDS = 35.0                # Total wall-clock budget per image download
+SYNC_TOTAL_DEADLINE_SECONDS = 120.0          # Total wall-clock budget for an entire `ephemeris sync`
 
 DEFAULT_CONFIG: dict = {
     "theme_name": "ephemeris",
@@ -173,29 +185,129 @@ class CandidateImage:
         self.summary = _clean_text(summary)[:420]
 
 
+def _read_bounded_local_bytes(path: Path, max_bytes: int = MAX_LOCAL_FILE_BYTES) -> bytes:
+    if not path.is_file():
+        return b""
+    with path.open("rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"{path} exceeds {max_bytes}-byte local file limit")
+    return data
+
+
+def _read_bounded_local_text(path: Path, max_bytes: int = MAX_LOCAL_FILE_BYTES) -> str:
+    return _read_bounded_local_bytes(path, max_bytes=max_bytes).decode("utf-8", errors="replace")
+
+
 def load_config(path: Path | None = None) -> dict:
     cfg = dict(DEFAULT_CONFIG)
     target = path or DEFAULT_CONFIG_PATH
     if target.is_file():
-        with target.open("rb") as fh:
-            cfg.update(tomllib.load(fh))
+        raw = _read_bounded_local_bytes(target, max_bytes=MAX_LOCAL_FILE_BYTES)
+        if raw:
+            cfg.update(tomllib.loads(raw.decode("utf-8")))
     return cfg
 
 
-def http_get(url: str, timeout: int = 20, browser_ua: bool = False) -> bytes:
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Bounds redirect hops and restricts every redirect target strictly to HTTP(S)."""
+
+    def __init__(self, max_redirects: int = MAX_REDIRECTS) -> None:
+        super().__init__()
+        self.max_redirects = max_redirects
+        self.redirects_seen = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.redirects_seen += 1
+        if self.redirects_seen > self.max_redirects:
+            raise urllib.error.HTTPError(req.full_url, code, "Too many redirects", headers, fp)
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_safe_http_url(resolved):
+            raise urllib.error.URLError(f"Blocked non-HTTP(S) redirect target: {resolved!r}")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def http_get(
+    url: str,
+    timeout: float = FEED_DEADLINE_SECONDS,
+    browser_ua: bool = False,
+    *,
+    max_bytes: int = MAX_FEED_BYTES,
+    deadline: float | None = None,
+) -> bytes:
+    """Downloads an HTTP(S) resource with a strict byte ceiling and monotonic wall-clock deadline."""
+    if not _is_safe_http_url(url):
+        raise ValueError(f"Refusing non-HTTP(S) request URL: {url!r}")
+    if max_bytes <= 0:
+        raise ValueError("HTTP byte budget exhausted")
+
+    now = time.monotonic()
+    effective_deadline = now + float(timeout)
+    if deadline is not None:
+        effective_deadline = min(effective_deadline, deadline)
+    remaining = effective_deadline - now
+    if remaining <= 0:
+        raise TimeoutError(f"Transfer deadline expired before connecting to {url}")
+
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": BROWSER_UA if browser_ua else USER_AGENT,
             "Accept": "*/*",
+            "Accept-Encoding": "identity",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    sock_timeout = max(0.25, min(10.0, remaining))
+
+    with opener.open(req, timeout=sock_timeout) as resp:
+        final_url = resp.geturl()
+        if not _is_safe_http_url(final_url):
+            raise ValueError(f"Blocked non-HTTP(S) final response URL: {final_url!r}")
+
+        cl_header = resp.headers.get("Content-Length")
+        if cl_header:
+            try:
+                declared_len = int(cl_header.strip())
+            except ValueError:
+                declared_len = -1
+            if declared_len > max_bytes:
+                raise ValueError(f"Remote Content-Length {declared_len} exceeds {max_bytes}-byte ceiling")
+
+        buf = bytearray()
+        raw_sock = getattr(getattr(resp, "fp", None), "raw", None)
+        sock = getattr(raw_sock, "_sock", None)
+        read_fn = getattr(resp, "read1", resp.read)
+
+        while True:
+            rem = effective_deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Total download deadline ({timeout:.1f}s) exceeded for {url}")
+            if sock is not None:
+                try:
+                    sock.settimeout(max(0.1, min(10.0, rem)))
+                except Exception:
+                    pass
+            to_read = min(HTTP_CHUNK_BYTES, max_bytes - len(buf) + 1)
+            chunk = read_fn(to_read)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError(f"Remote response from {url} exceeded {max_bytes}-byte ceiling")
+
+        return bytes(buf)
 
 
-def http_get_json(url: str, timeout: int = 20, browser_ua: bool = False) -> object:
-    raw = http_get(url, timeout=timeout, browser_ua=browser_ua)
+def http_get_json(
+    url: str,
+    timeout: float = FEED_DEADLINE_SECONDS,
+    browser_ua: bool = False,
+    *,
+    max_bytes: int = MAX_FEED_BYTES,
+    deadline: float | None = None,
+) -> object:
+    raw = http_get(url, timeout=timeout, browser_ua=browser_ua, max_bytes=max_bytes, deadline=deadline)
     return json.loads(raw.decode("utf-8", errors="replace"))
 
 
@@ -258,6 +370,10 @@ def _extract_rss_candidates(
     max_items: int = 5,
     reject_substrings: tuple[str, ...] = ("nasa-logo", "avatar", "favicon", "1x1", "pixel"),
 ) -> list[CandidateImage]:
+    if len(xml_bytes) > MAX_FEED_BYTES:
+        raise ValueError("XML feed exceeds MAX_FEED_BYTES")
+    if re.search(rb"<!\s*(?:ENTITY|DOCTYPE\b[^>]*\[)", xml_bytes, re.I):
+        raise ValueError("Refusing XML feed with DTD entity declarations")
     root = ET.fromstring(xml_bytes)
     items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
     candidates: list[CandidateImage] = []
@@ -697,6 +813,8 @@ def transcode_and_cap_image(
     prefer_webp: bool = True,
     webp_quality: int = 90,
 ) -> tuple[Path, int, int]:
+    if width <= 0 or height <= 0 or (width * height) > MAX_IMAGE_PIXELS:
+        raise ValueError(f"Image dimensions {width}x{height} exceed {MAX_IMAGE_PIXELS}-pixel safety limit")
     needs_resize = max(width, height) > max_edge
     scale = min(1.0, max_edge / float(max(width, height)))
     target_w = max(1, int(round(width * scale)))
@@ -705,6 +823,7 @@ def transcode_and_cap_image(
     try:
         from PIL import Image  # type: ignore
 
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
         with Image.open(io.BytesIO(raw_bytes)) as im:
             im = im.convert("RGB")
             if needs_resize:
@@ -789,7 +908,10 @@ def get_active_omarchy_theme() -> str:
         XDG_CONFIG / "omarchy" / "current" / "theme.name",
     ):
         if p.is_file():
-            return p.read_text(encoding="utf-8", errors="replace").strip()
+            try:
+                return _read_bounded_local_text(p, max_bytes=4096).strip()
+            except Exception:
+                continue
     if shutil.which("omarchy"):
         res = subprocess.run(["omarchy", "theme", "current"], capture_output=True, text=True, check=False, timeout=5)
         if res.returncode == 0 and res.stdout.strip():
@@ -906,7 +1028,8 @@ def send_notification(summary: str, body: str, icon_path: Path | None = None) ->
 def load_manifest() -> dict[str, dict]:
     if MANIFEST_PATH.is_file():
         try:
-            return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            parsed = json.loads(_read_bounded_local_text(MANIFEST_PATH, max_bytes=MAX_LOCAL_FILE_BYTES))
+            return parsed if isinstance(parsed, dict) else {}
         except Exception:
             return {}
     return {}
@@ -1040,6 +1163,7 @@ def adapt_palette_from_wallpaper(image_path: Path, cfg: dict, mode_override: str
         try:
             from PIL import Image  # type: ignore
 
+            Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
             with Image.open(image_path) as im:
                 small = im.convert("RGB").resize((64, 64))
                 best_score = -1.0
@@ -1074,6 +1198,9 @@ def _download_first_valid(
     bg_dir: Path,
     cfg: dict,
     seen_hashes: set[str],
+    *,
+    sync_deadline: float | None = None,
+    remaining_budget: list[int] | None = None,
 ) -> dict | None:
     min_w = int(cfg.get("min_width", 1600))
     max_edge = int(cfg.get("max_edge", 5120))
@@ -1083,17 +1210,32 @@ def _download_first_valid(
     slug = source.replace("_", "-")
     dest_stem = bg_dir / f"{slot}-{slug}-{today.isoformat()}"
 
-    for cand in candidates:
-        for url in cand.urls:
+    for cand in candidates[:4]:
+        for url in cand.urls[:4]:
+            if sync_deadline is not None and time.monotonic() >= sync_deadline:
+                return None
+            byte_cap = MAX_IMAGE_BYTES
+            if remaining_budget is not None:
+                if remaining_budget[0] < 65536:
+                    return None
+                byte_cap = min(MAX_IMAGE_BYTES, remaining_budget[0])
             try:
-                raw = http_get(url, timeout=30, browser_ua=(source in ("bing", "spotlight", "wallhaven")))
+                raw = http_get(
+                    url,
+                    timeout=IMAGE_DEADLINE_SECONDS,
+                    browser_ua=(source in ("bing", "spotlight", "wallhaven")),
+                    max_bytes=byte_cap,
+                    deadline=sync_deadline,
+                )
+                if remaining_budget is not None:
+                    remaining_budget[0] = max(0, remaining_budget[0] - len(raw))
                 if len(raw) < 65536:
                     continue
                 dims = parse_image_dimensions(raw)
                 if not dims:
                     continue
                 w, h, ext = dims
-                if w < min_w or (landscape_only and w < h):
+                if w < min_w or (landscape_only and w < h) or (w * h) > MAX_IMAGE_PIXELS:
                     continue
                 digest = hashlib.sha256(raw).hexdigest()
                 if digest in seen_hashes:
@@ -1172,18 +1314,27 @@ def cmd_sync(args: argparse.Namespace, cfg: dict) -> int:
             if matches and not args.force:
                 existing_today[source] = matches[0]
 
+        sync_deadline = time.monotonic() + SYNC_TOTAL_DEADLINE_SECONDS
+        remaining_budget = [MAX_SYNC_DOWNLOAD_BYTES]
+
         to_fetch = [(idx, s) for idx, s in enumerate(enabled, start=1) if s not in existing_today]
         fetched: dict[str, list[CandidateImage]] = {}
         if to_fetch:
-            with ThreadPoolExecutor(max_workers=min(6, len(to_fetch))) as pool:
+            feed_phase_timeout = max(5.0, min(30.0, sync_deadline - time.monotonic()))
+            pool = ThreadPoolExecutor(max_workers=min(6, len(to_fetch)))
+            try:
                 fut_map = {pool.submit(PROVIDERS[s], cfg, today): (idx, s) for idx, s in to_fetch}
-                for fut in as_completed(fut_map):
+                for fut in as_completed(fut_map, timeout=feed_phase_timeout):
                     _, s = fut_map[fut]
                     try:
-                        fetched[s] = fut.result()
+                        fetched[s] = fut.result(timeout=0.1)
                     except Exception as exc:
                         print(f"[{s}] fetch error: {exc}", file=sys.stderr)
                         fetched[s] = []
+            except TimeoutError:
+                print("Feed discovery phase reached wall-clock budget; continuing with ready sources.", file=sys.stderr)
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
         seen_hashes: set[str] = {
             str(entry.get("sha256"))
@@ -1192,13 +1343,26 @@ def cmd_sync(args: argparse.Namespace, cfg: dict) -> int:
         }
 
         for idx, source in enumerate(enabled, start=1):
+            if time.monotonic() >= sync_deadline or remaining_budget[0] < 65536:
+                print("Sync download budget reached; stopping remaining downloads.", file=sys.stderr)
+                break
             if source in existing_today:
                 print(f"[{idx}] {source}: up-to-date ({existing_today[source].name})")
                 continue
             cands = fetched.get(source, [])
             if not cands:
                 continue
-            rec = _download_first_valid(cands, idx, source, today, bg_dir, cfg, seen_hashes)
+            rec = _download_first_valid(
+                cands,
+                idx,
+                source,
+                today,
+                bg_dir,
+                cfg,
+                seen_hashes,
+                sync_deadline=sync_deadline,
+                remaining_budget=remaining_budget,
+            )
             if rec:
                 manifest[rec["filename"]] = rec
                 print(f"[{idx}] {source}: saved {rec['filename']} ({rec['width']}x{rec['height']}) — {rec['title']}")
@@ -1355,7 +1519,10 @@ def cmd_info(args: argparse.Namespace, cfg: dict) -> int:
 def cmd_menu_or_info(args: argparse.Namespace, cfg: dict) -> int:
     menu_ext = XDG_CONFIG / "omarchy" / "extensions" / "omarchy-menu.jsonc"
     if shutil.which("omarchy") and menu_ext.is_file():
-        txt = menu_ext.read_text(encoding="utf-8", errors="replace")
+        try:
+            txt = _read_bounded_local_text(menu_ext, max_bytes=MAX_LOCAL_FILE_BYTES)
+        except Exception:
+            txt = ""
         if '"style.ephemeris"' in txt:
             res = subprocess.run(["omarchy", "menu", "toggle", "style.ephemeris"], check=False, timeout=5)
             if res.returncode == 0:
@@ -1471,7 +1638,7 @@ def cmd_merge_menu(args: argparse.Namespace, cfg: dict) -> int:
     data: dict = {}
     if menu_file.is_file():
         try:
-            data = json.loads(_strip_jsonc(menu_file.read_text(encoding="utf-8")))
+            data = json.loads(_strip_jsonc(_read_bounded_local_text(menu_file, max_bytes=MAX_LOCAL_FILE_BYTES)))
             if not isinstance(data, dict):
                 data = {}
         except Exception as exc:

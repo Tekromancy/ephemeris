@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "com.tekromancy.ephemeris",
   "name": "Ephemeris",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "Tekromancy",
   "license": "MIT",
   "description": "Multi-source Picture of the Day wallpaper sync and active photo title/credit bar widget for Omarchy.",

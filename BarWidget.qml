@@ -77,7 +77,7 @@ BarWidget {
         onTriggered: root.refreshStatus()
     }
 
-    // Supervised timeout guard so child processes never stall
+    // Supervised timeout guards so short CLI helpers and background syncs never stall
     Timer {
         id: watchdogTimer
         interval: 15000
@@ -89,6 +89,16 @@ BarWidget {
         }
     }
 
+    Timer {
+        id: syncWatchdogTimer
+        interval: 140000
+        running: syncProc.running
+        repeat: false
+        onTriggered: {
+            if (syncProc.running) syncProc.running = false
+        }
+    }
+
     Process {
         id: statusProc
         stdout: StdioCollector {
@@ -97,7 +107,9 @@ BarWidget {
         }
         onExited: function(exitCode) {
             if (exitCode !== 0) return
-            var raw = (statusOut.text || "").trim()
+            var rawText = statusOut.text || ""
+            if (rawText.length > 65536) return
+            var raw = rawText.trim()
             if (!raw) return
             try {
                 var parsed = JSON.parse(raw)
